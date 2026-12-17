@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="ms">
+<head>
+<meta charset="utf-8">
+<title>AI Passport - Rangka Retro Pixel 8-bit</title>
+<style>
+  @font-face { font-family: "PS2P"; src: url("PressStart2P-Regular.ttf"); }
+  :root {
+    --bg: #1B1B3A; --acc: #5EE6A0; --txt: #E8E8E8; --acc2: #F2A93B; --warn: #FF5C7A;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; border-radius: 0; }
+  body { background: #0E0E1F; font-family: "PS2P", monospace; color: var(--txt);
+         padding: 24px; -webkit-font-smoothing: none; }
+  h1 { font-size: 16px; color: var(--acc); margin-bottom: 8px; }
+  .sub { font-size: 8px; line-height: 14px; margin-bottom: 20px; color: var(--txt); }
+  .row { display: flex; gap: 24px; flex-wrap: wrap; }
+  .cap { font-size: 8px; color: var(--acc2); margin-top: 8px; width: 240px; line-height: 14px; }
+
+  /* Skrin sebenar: 240 x 320 */
+  .screen { width: 240px; height: 320px; background: var(--bg); position: relative;
+            overflow: hidden; font-size: 8px; line-height: 12px; }
+  .f16 { font-size: 16px; line-height: 20px; }
+  .acc { color: var(--acc); } .acc2 { color: var(--acc2); } .warn { color: var(--warn); }
+  .box { border: 3px solid var(--acc); }
+  .box2 { border: 3px solid var(--acc2); }
+  .boxw { border: 3px solid var(--warn); }
+  .boxt { border: 3px solid var(--txt); }
+
+  .status { height: 20px; display: flex; justify-content: space-between; align-items: center;
+            padding: 0 6px; border-bottom: 3px solid var(--acc); }
+  .tabs { display: flex; gap: 3px; }
+  .tab { width: 10px; height: 10px; border: 3px solid var(--acc); }
+  .tab.on { background: var(--acc); }
+  .bat { display: flex; align-items: center; gap: 2px; }
+  .batbody { width: 22px; height: 10px; border: 3px solid var(--txt); position: relative; }
+  .batfill { position: absolute; left: 0; top: 0; bottom: 0; width: 10px; background: var(--acc); }
+  .batnub { width: 3px; height: 4px; background: var(--txt); }
+
+  .title { margin: 8px 6px 0; padding: 4px 6px; background: var(--acc); color: var(--bg); }
+  .content { padding: 6px; }
+  .hint { position: absolute; left: 0; right: 0; bottom: 0; height: 20px;
+          border-top: 3px solid var(--acc); display: flex; justify-content: space-between;
+          align-items: center; padding: 0 6px; }
+  .k { background: var(--txt); color: var(--bg); padding: 1px 2px; }
+
+  .field { margin-bottom: 6px; }
+  .lbl { color: var(--acc2); }
+  .pix { display: grid; gap: 0; }
+  .pix i { width: 4px; height: 4px; display: block; }
+
+  table { border-collapse: collapse; width: 100%; }
+  td { padding: 3px 4px; }
+  tr.next td { background: var(--acc); color: var(--bg); }
+  tr.past td { color: var(--acc2); }
+</style>
+</head>
+<body>
+<h1>AI PASSPORT - RANGKA v0.1</h1>
+<p class="sub">TEMA RETRO PIXEL 8-BIT. SETIAP SKRIN = 240x320 PIKSEL SEBENAR.<br>
+DATA DALAM RANGKA INI HANYA CONTOH, BUKAN DATA ANDA.</p>
+
+<div class="row">
+
+<!-- ===================== PAGE 1: BIODATA ===================== -->
+<div>
+<div class="screen">
+  <div class="status">
+    <div class="tabs"><div class="tab on"></div><div class="tab"></div><div class="tab"></div><div class="tab"></div></div>
+    <span>08:42</span>
+    <div class="bat"><div class="batbody"><div class="batfill"></div></div><div class="batnub"></div></div>
+  </div>
+  <div class="title f16">BIODATA</div>
+  <div class="content">
+    <div style="display:flex; gap:6px; margin-bottom:8px;">
+      <div class="box" style="width:62px;height:62px;padding:4px;">
+        <div class="pix" id="avatar" style="grid-template-columns:repeat(12,4px);"></div>
+      </div>
+      <div style="flex:1;">
+        <div class="lbl">NAMA</div>
+        <div style="margin-bottom:6px;">AHMAD BIN ALI</div>
+        <div class="lbl">T. LAHIR</div>
+        <div>01-01-1990</div>
+      </div>
+    </div>
+    <div class="field"><span class="lbl">DARAH</span> O+</div>
+    <div class="field"><span class="lbl">ALERGI</span> TIADA</div>
+    <div class="field"><span class="lbl">ALAMAT</span><br>KUALA LUMPUR</div>
+    <div class="boxw" style="padding:4px; margin-top:6px;">
+      <div class="warn">KECEMASAN</div>
+      <div>SITI 012-3456789</div>
+    </div>
+  </div>
+  <div class="hint"><span><span class="k">UP</span><span class="k">DN</span> PAGE</span><span><span class="k">OK</span> -</span></div>
+</div>
+<p class="cap">PAGE 1 BIODATA. DATA TETAP, DISIMPAN DALAM FIRMWARE. TIADA INTERNET.</p>
+</div>
+
+<!-- ===================== PAGE 2: WAKTU SOLAT ===================== -->
+<div>
+<div class="screen">
+  <div class="status">
+    <div class="tabs"><div class="tab"></div><div class="tab on"></div><div class="tab"></div><div class="tab"></div></div>
+    <span>13:05</span>
+    <div class="bat"><div class="batbody"><div class="batfill"></div></div><div class="batnub"></div></div>
+  </div>
+  <div class="title f16">SOLAT</div>
+  <div class="content">
+    <div style="display:flex; justify-content:space-between; margin-bottom:6px;">
+      <span class="acc2">ZON WLY01</span><span>17-12-2026</span>
+    </div>
+    <div class="box2" style="padding:6px; margin-bottom:6px; text-align:center;">
+      <div>ASAR DALAM</div>
+      <div class="f16 acc2" style="margin-top:4px;">03:12:40</div>
+    </div>
+    <table>
+      <tr class="past"><td>SUBUH</td><td style="text-align:right">05:58</td></tr>
+      <tr class="past"><td>SYURUK</td><td style="text-align:right">07:09</td></tr>
+      <tr class="past"><td>ZOHOR</td><td style="text-align:right">13:11</td></tr>
+      <tr class="next"><td>ASAR</td><td style="text-align:right">16:35</td></tr>
+      <tr><td>MAGHRIB</td><td style="text-align:right">19:08</td></tr>
+      <tr><td>ISYAK</td><td style="text-align:right">20:23</td></tr>
+    </table>
+  </div>
+  <div class="hint"><span><span class="k">UP</span><span class="k">DN</span> PAGE</span><span><span class="k">OK</span> ESOK</span></div>
+</div>
+<p class="cap">PAGE 2 WAKTU SOLAT. DARI FAIL JSON JAKIM ANDA. JAM DISELARASKAN MELALUI WI-FI.</p>
+</div>
+
+<!-- ===================== PAGE 3: KAD BISNES ===================== -->
+<div>
+<div class="screen">
+  <div class="status">
+    <div class="tabs"><div class="tab"></div><div class="tab"></div><div class="tab on"></div><div class="tab"></div></div>
+    <span>13:05</span>
+    <div class="bat"><div class="batbody"><div class="batfill"></div></div><div class="batnub"></div></div>
+  </div>
+  <div class="title f16">KAD</div>
+  <div class="content">
+    <div class="box" style="padding:6px; margin-bottom:6px;">
+      <div class="f16 acc" style="margin-bottom:6px;">AHMAD</div>
+      <div>PENGASAS</div>
+      <div class="acc2" style="margin-top:4px;">SYARIKAT ABC</div>
+    </div>
+    <div style="display:flex; gap:6px;">
+      <div style="flex:1;">
+        <div class="field"><span class="lbl">TEL</span><br>012-3456789</div>
+        <div class="field"><span class="lbl">EMEL</span><br>HAI@ABC.MY</div>
+        <div class="field"><span class="lbl">WEB</span><br>ABC.MY</div>
+      </div>
+      <div class="boxt" style="background:#E8E8E8; padding:3px; height:max-content;">
+        <div class="pix" id="qr" style="grid-template-columns:repeat(21,4px);"></div>
+      </div>
+    </div>
+  </div>
+  <div class="hint"><span><span class="k">UP</span><span class="k">DN</span> PAGE</span><span><span class="k">OK</span> QR BESAR</span></div>
+</div>
+<p class="cap">PAGE 3 KAD BISNES. OK = QR PENUH SKRIN UNTUK DIIMBAS. NFC BOLEH SIMPAN LINK YANG SAMA.</p>
+</div>
+
+<!-- ===================== PAGE 4: AI AGENT ===================== -->
+<div>
+<div class="screen">
+  <div class="status">
+    <div class="tabs"><div class="tab"></div><div class="tab"></div><div class="tab"></div><div class="tab on"></div></div>
+    <span>13:05</span>
+    <div class="bat"><div class="batbody"><div class="batfill"></div></div><div class="batnub"></div></div>
+  </div>
+  <div class="title f16">AI</div>
+  <div class="content">
+    <div style="display:flex; gap:6px; align-items:center; margin-bottom:6px;">
+      <div class="box" style="padding:3px;">
+        <div class="pix" id="bot" style="grid-template-columns:repeat(10,4px);"></div>
+      </div>
+      <div>
+        <div class="boxw warn" style="padding:2px 4px; margin-bottom:4px;">MEREKAM</div>
+        <div class="acc">WIFI OK</div>
+      </div>
+    </div>
+    <div class="box2" style="padding:4px; margin-bottom:6px;">
+      <div class="acc2">ANDA</div>
+      <div>CUACA DI KL HARI INI?</div>
+    </div>
+    <div class="box" style="padding:4px;">
+      <div class="acc">AI</div>
+      <div>KL HARI INI 31C, HUJAN PETANG SEKITAR JAM 4. BAWA PAYUNG.</div>
+    </div>
+  </div>
+  <div class="hint"><span><span class="k">UP</span><span class="k">DN</span> PAGE</span><span>TAHAN <span class="k">OK</span> CAKAP</span></div>
+</div>
+<p class="cap">PAGE 4 AI AGENT. TAHAN OK UNTUK BERCAKAP, LEPAS UNTUK HANTAR. JAWAPAN DIBACA DAN DIPAPAR.</p>
+</div>
+
+</div>
+
+<script>
+// Lukis seni pixel (grid ringkas, warna penuh sahaja, tiada opacity)
+const C = {".":null, "g":"#5EE6A0", "t":"#E8E8E8", "a":"#F2A93B", "w":"#FF5C7A", "b":"#1B1B3A"};
+function draw(id, rows) {
+  const el = document.getElementById(id);
+  rows.forEach(r => [...r].forEach(ch => {
+    const i = document.createElement("i");
+    if (C[ch]) i.style.background = C[ch];
+    el.appendChild(i);
+  }));
+}
+draw("avatar", [
+  "....aaaa....",
+  "...aaaaaa...",
+  "..aattttaa..",
+  "..atttttta..",
+  "..tbttttbt..",
+  "..tttttttt..",
+  "..ttwwwwtt..",
+  "...tttttt...",
+  "....tttt....",
+  "..gggggggg..",
+  ".gggggggggg.",
+  ".gggggggggg."
+]);
+draw("bot", [
+  "....gg....",
+  ".gggggggg.",
+  ".gttttttg.",
+  ".gtbttbtg.",
+  ".gttttttg.",
+  ".gtwwwwtg.",
+  ".gggggggg.",
+  "...gggg...",
+  ".gggggggg.",
+  ".g.gggg.g."
+]);
+// QR contoh (bukan kod sebenar)
+const qr = [];
+for (let y = 0; y < 21; y++) {
+  let r = "";
+  for (let x = 0; x < 21; x++) {
+    const inF = (fx, fy) => x >= fx && x < fx + 7 && y >= fy && y < fy + 7;
+    let on;
+    if (inF(0,0) || inF(14,0) || inF(0,14)) {
+      const fx = x < 7 ? 0 : 14, fy = y < 7 ? 0 : 14;
+      const dx = x - fx, dy = y - fy;
+      on = dx === 0 || dx === 6 || dy === 0 || dy === 6 || (dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4);
+    } else on = ((x * 7 + y * 13 + x * y) % 5) < 2;
+    r += on ? "b" : ".";
+  }
+  qr.push(r);
+}
+draw("qr", qr);
+</script>
+</body>
+</html>
