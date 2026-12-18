@@ -93,6 +93,24 @@ run_static_checks() {
             -o "${test_dir}/test_demo_navigation"
         "${test_dir}/test_demo_navigation"
     fi
+    # Pasport Solat pure logic (next prayer, countdown, formatting, Hijri fallback).
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain/app_pasport_solat \
+        tests/test_solat_logic.c main/app_pasport_solat/solat_logic.c \
+        main/app_pasport_solat/sample_data.c -o "${test_dir}/test_solat_logic"
+    "${test_dir}/test_solat_logic"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain/app_pasport_solat \
+        tests/test_solat_json.c main/app_pasport_solat/solat_json.c \
+        main/app_pasport_solat/solat_logic.c main/app_pasport_solat/sample_data.c \
+        -o "${test_dir}/test_solat_json"
+    "${test_dir}/test_solat_json"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain/app_pasport_solat \
+        tests/test_solat_input.c main/app_pasport_solat/solat_input.c \
+        main/app_pasport_solat/zones.c main/app_pasport_solat/solat_logic.c \
+        main/app_pasport_solat/sample_data.c -o "${test_dir}/test_solat_input"
+    "${test_dir}/test_solat_input"
+    "${CC:-cc}" -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -Imain/app_pasport_solat \
+        tests/test_xz_proto.c main/app_pasport_solat/xz_proto.c -lm -o "${test_dir}/test_xz_proto"
+    "${test_dir}/test_xz_proto"
     # key_guard.h is reusable; test its behaviour whenever a branch keeps it.
     if [[ -f main/key_guard.h ]]; then
         "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
@@ -175,7 +193,16 @@ run_firmware_checks() (
     validation_build_dir="$(mktemp -d /tmp/ai-passport-firmware.XXXXXX)"
     trap 'case "${validation_build_dir}" in /tmp/ai-passport-firmware.*) rm -rf -- "${validation_build_dir}" ;; esac' EXIT
 
-    SDKCONFIG_DEFAULTS="${repo_root}/sdkconfig.defaults" \
+    # Application settings chosen with `idf.py menuconfig` (CONFIG_PS_*, e.g.
+    # Wi-Fi credentials and zone) live only in the developer's ignored root
+    # sdkconfig. Carry just those lines into the isolated build; never print them.
+    local defaults="${repo_root}/sdkconfig.defaults"
+    if [[ -f "${repo_root}/sdkconfig" ]] && grep -q '^CONFIG_PS_' "${repo_root}/sdkconfig"; then
+        grep '^CONFIG_PS_' "${repo_root}/sdkconfig" > "${validation_build_dir}/sdkconfig.app"
+        defaults="${defaults};${validation_build_dir}/sdkconfig.app"
+        echo "App settings: using CONFIG_PS_* from local sdkconfig (values not shown)"
+    fi
+    SDKCONFIG_DEFAULTS="${defaults}" \
         idf.py -B "${validation_build_dir}" \
         -D "SDKCONFIG=${validation_build_dir}/sdkconfig" build
     idf.py -B "${validation_build_dir}" merge-bin \

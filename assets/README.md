@@ -17,6 +17,12 @@ Store reusable font files and generated font sources in `fonts/`.
 - Check Flash and internal-RAM impact before adding a font; the ESP32-C3 has no PSRAM.
 - Do not commit fonts whose license does not permit redistribution.
 
+| File | Format and range | Use, source and license |
+| --- | --- | --- |
+| [`fonts/press-start-2p/PressStart2P-Regular.ttf`](fonts/press-start-2p/PressStart2P-Regular.ttf) | TrueType, Latin | Press Start 2P by CodeMan38, from [google/fonts](https://github.com/google/fonts/tree/main/ofl/pressstart2p), SIL Open Font License 1.1 ([`OFL.txt`](fonts/press-start-2p/OFL.txt)). Converted for the Pasport Solat app to `main/app_pasport_solat/fonts/pixel_font_{8,16}.c` with `npx lv_font_conv@1.5.3 --font <ttf> --size {8,16} --bpp 1 --range 0x20-0x7E --format lvgl --no-compress --lv-font-name pixel_font_{8,16}` (about 17 KB and 25 KB of Flash source, no RAM). |
+| [`avatar.png`](avatar.png) | PNG, 96x96 RGBA | Pasport Solat profile avatar, supplied by the user (pixel-art character). Background removed, cropped to head and shoulders and area-averaged down to 96x96 (the full on-screen size, for a sharp image); `main/app_pasport_solat/avatar_gen.py` converts it into an RGB565A8 image at build time. |
+| [`nex_ai.png`](nex_ai.png) | PNG, 1152x96 RGBA (12 frames) | NEX AI robot poses for the voice-assistant screen, cut by hand from an animated GIF supplied by the user: white background removed, each frame cropped to the robot and area-averaged to 96x96. Frame order follows `nex_face_t` in `main/app_pasport_solat/ui_screens.h`; `main/app_pasport_solat/nex_gen.py` converts them into RGB565A8 images at build time. |
+
 ## Images
 
 Store reusable source images and generated display assets in `images/`.

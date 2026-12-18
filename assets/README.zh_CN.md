@@ -15,6 +15,12 @@
 - 添加字库前评估 Flash 与内部 RAM 影响；ESP32-C3 无 PSRAM。
 - 不提交许可不允许分发的字库。
 
+| 文件 | 格式与字符范围 | 用途、来源与许可 |
+| --- | --- | --- |
+| [`fonts/press-start-2p/PressStart2P-Regular.ttf`](fonts/press-start-2p/PressStart2P-Regular.ttf) | TrueType，拉丁字符 | Press Start 2P（作者 CodeMan38），来自 [google/fonts](https://github.com/google/fonts/tree/main/ofl/pressstart2p)，SIL Open Font License 1.1（[`OFL.txt`](fonts/press-start-2p/OFL.txt)）。为 Pasport Solat 应用转换为 `main/app_pasport_solat/fonts/pixel_font_{8,16}.c`，命令：`npx lv_font_conv@1.5.3 --font <ttf> --size {8,16} --bpp 1 --range 0x20-0x7E --format lvgl --no-compress --lv-font-name pixel_font_{8,16}`（Flash 源文件约 17 KB 与 25 KB，不占 RAM）。 |
+| [`avatar.png`](avatar.png) | PNG，96x96 RGBA | Pasport Solat 的头像，由用户提供（像素风人物）。已去除背景、裁剪为头肩部并按区域平均缩小到 96x96（屏幕上的实际尺寸，保证清晰）；构建时由 `main/app_pasport_solat/avatar_gen.py` 转换为 RGB565A8 图像。 |
+| [`nex_ai.png`](nex_ai.png) | PNG，1152x96 RGBA（12 帧） | 语音助手页面的 NEX AI 机器人姿势，从用户提供的动画 GIF 中裁切：去除白色背景，每帧裁切到机器人并按区域平均缩小到 96x96。帧顺序与 `main/app_pasport_solat/ui_screens.h` 中的 `nex_face_t` 一致；构建时由 `main/app_pasport_solat/nex_gen.py` 转换为 RGB565A8 图像。 |
+
 ## 图片（images）
 
 可复用的源图与生成的显示资产放在 `images/`。

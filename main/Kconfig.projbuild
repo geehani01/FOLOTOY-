@@ -1,0 +1,42 @@
+menu "Pasport Solat"
+
+    config PS_WIFI_SSID
+        string "Nama Wi-Fi (SSID, 2.4 GHz sahaja)"
+        default ""
+        help
+            Wi-Fi network used only while syncing prayer times and the clock.
+            Leave empty to run offline with stored data. The value is kept in
+            your local, git-ignored sdkconfig and never committed.
+
+    config PS_WIFI_PASSWORD
+        string "Kata laluan Wi-Fi"
+        default ""
+        help
+            Password for PS_WIFI_SSID. Stored in the local sdkconfig and in the
+            built firmware image: do not share that firmware file.
+
+    config PS_ZONE_DEFAULT
+        string "Zon JAKIM lalai"
+        default "SBH07"
+        help
+            JAKIM zone code used until another zone is chosen on the device.
+
+    config PS_SNTP_SERVER
+        string "Pelayan SNTP"
+        default "pool.ntp.org"
+
+    config PS_XZ_OTA_URL
+        string "TANYA GEE: alamat daftar masuk xiaozhi (OTA)"
+        default "https://api.tenclass.net/xiaozhi/ota/"
+        help
+            Check-in address of the xiaozhi.me service. A new device receives a
+            6-digit code here; enter it for your agent at xiaozhi.me. Change it
+            only when you run your own xiaozhi server.
+
+    config PS_XZ_WS_URL
+        string "TANYA GEE: alamat WebSocket sandaran"
+        default "wss://api.tenclass.net/xiaozhi/v1/"
+        help
+            Used only when the check-in answer does not include a WebSocket address.
+
+endmenu

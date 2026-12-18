@@ -44,3 +44,16 @@ CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
 CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
 CONFIG_BT_NIMBLE_HOST_BASED_PRIVACY=n
 CONFIG_BT_NIMBLE_NVS_PERSIST=n
+
+# --- Pasport Solat: TANYA GEE (xiaozhi.me voice agent) ---
+# RAM is tight without PSRAM: allocate TLS buffers only while a connection needs
+# them and free the certificate data after the handshake.
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y
+CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT=y
+# Fewer preallocated Wi-Fi receive buffers (default 10) leave ~6 KB more heap
+# for the Opus codecs; the voice traffic is small.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+# Half-height LVGL draw buffer (20 lines = 9.6 KB, default 40): frees RAM for
+# TLS + Opus during a TANYA GEE conversation; screens here redraw rarely.
+CONFIG_BSP_LVGL_DRAW_BUFFER_LINES=20

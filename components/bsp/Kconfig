@@ -1,0 +1,12 @@
+menu "FoloToy AI Passport BSP"
+
+config BSP_LVGL_DRAW_BUFFER_LINES
+    int "LVGL draw buffer height (lines)"
+    range 10 80
+    default 40
+    help
+        Height of the single DMA draw buffer, in screen lines (240 px wide,
+        RGB565: 480 bytes per line). More lines redraw faster; fewer lines
+        leave more internal RAM for the app (TLS, Opus, Wi-Fi).
+
+endmenu

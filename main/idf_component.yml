@@ -1,0 +1,6 @@
+## Pasport Solat: components for the xiaozhi.me voice agent (TANYA GEE screen).
+dependencies:
+  espressif/esp_websocket_client: "~1.5.0"
+  espressif/esp_audio_codec: "~2.4.0"
+  # Keep the LVGL version the UI was built and checked with (the BSP allows ^9.5.0).
+  lvgl/lvgl: "9.5.0"

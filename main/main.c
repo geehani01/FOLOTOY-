@@ -1,279 +1,867 @@
-// main/main.c —— FoloToy AI Passport BSP 驱动参考示例:初始化 + 菜单 + 按键分发。
+// main/main.c -- Pasport Solat (Fasa 4).
 //
-// 按键语义(全局统一):
-//   上/下 短按   菜单中=移动选中项;演示页中=该页自定义
-//   确定  短按   菜单中=进入选中项;演示页中=该页自定义
-//   确定  长按   演示页中=返回菜单(由本文件统一拦截)
-#include "bsp_i2c.h"
-#include "bsp_display.h"
-#include "bsp_button.h"
-#include "bsp_audio.h"
+// Buttons
+//   UP / DOWN click   previous / next screen
+//                     (PASPORT -> WAKTU SOLAT -> TANYA GEE -> TETAPAN)
+//   On TANYA GEE (xiaozhi.me voice agent): hold OK = talk, release = send;
+//                 press OK while GEE speaks = interrupt; DOWN long = new chat
+//   OK click          sync now (confirmed after 350 ms so a double press is not a sync)
+//   OK double         silence: stop the beep now, or skip the next one
+//   OK long           go to TETAPAN and choose a zone
+//     zone mode: UP/DOWN change zone, OK confirm, OK long cancel
+//   DOWN long (TETAPAN)  sound on/off
+//   Screen turns off after 30 s idle; any button while off only wakes it.
+//
+// Data flow
+//   boot: NVS -> restore clock if the RTC lost it -> load this month's data
+//   missing data / untrusted clock / OK -> sync worker: Wi-Fi -> SNTP -> HTTPS -> NVS
+//   Wi-Fi is switched off as soon as the sync ends; the app runs fully offline.
+//
+// Threads
+//   button callback (esp_timer task) -> enqueue only
+//   sync worker + audio worker: blocking work, report through the queue / notifications
+//   app task: one-second tick, input, sync results; LVGL only under bsp_lvgl_lock()
 #include "bsp_battery.h"
-#include "bsp_pins.h"      // 错误日志里要打印 BSP_LCD_* 引脚号
-#include "demo.h"
-#include "demo_navigation.h"
-#include "key_guard.h"
-#include "ui_pixel.h"
-#include "lvgl.h"
+#include "bsp_button.h"
+#include "bsp_display.h"
+#include "bsp_i2c.h"
+#include "ps_audio.h"
+#include "ps_storage.h"
+#include "ps_sync.h"
+#include "ps_xz.h"
+#include "ps_wifi.h"
+#include "solat_input.h"
+#include "solat_logic.h"
+#include "theme_pixel.h"
+#include "ui_screens.h"
+#include "zones.h"
+
+#include "esp_attr.h"
 #include "esp_log.h"
-#include "esp_sleep.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
 
-static const char *TAG = "main";
+#include <stdio.h>
+#include <string.h>
+#include <sys/time.h>
+#include <time.h>
 
-static const demo_entry_t DEMOS[] = {
-    { .name = "Display", .enter = demo_display_enter, .exit = demo_display_exit,
-      .key = demo_display_key },
-    { .name = "Button", .enter = demo_button_enter, .exit = demo_button_exit,
-      .key = demo_button_key },
-    { .name = "Audio", .enter = demo_audio_enter, .exit = demo_audio_exit,
-      .key = demo_audio_key, .start = demo_audio_start, .stop = demo_audio_stop },
-    { .name = "Battery", .enter = demo_battery_enter, .exit = demo_battery_exit,
-      .key = demo_battery_key },
-    { .name = "Wi-Fi", .enter = demo_wifi_enter, .exit = demo_wifi_exit,
-      .key = demo_wifi_key, .start = demo_wifi_start, .stop = demo_wifi_stop },
-    { .name = "BLE", .enter = demo_ble_enter, .exit = demo_ble_exit,
-      .key = demo_ble_key, .start = demo_ble_start, .stop = demo_ble_stop },
-    { .name = "Low Power", .enter = demo_low_power_enter, .exit = demo_low_power_exit,
-      .key = demo_low_power_key, .start = demo_low_power_start, .stop = demo_low_power_stop },
-};
-#define DEMO_COUNT (sizeof(DEMOS) / sizeof(DEMOS[0]))
-#define INPUT_QUEUE_DEPTH 8
+static const char *TAG = "pasport_solat";
+
+#define EVENT_QUEUE_DEPTH   16
+#define BATTERY_PERIOD_S    30
+#define CLOCK_SAVE_PERIOD_S (15 * 60)
+#define MESSAGE_HOLD_S      6
+#define SYNC_STACK          6144
+#define BACKLIGHT_ON        100
+#define BACKLIGHT_DIM       0        // screen fully off after SOLAT_IDLE_DIM_MS (30 s)
+#define RTC_TRUST_MAGIC     0x50534E54u      // "PSNT": SNTP succeeded this power cycle
+
+typedef enum { SCREEN_PASPORT = 0, SCREEN_SOLAT, SCREEN_AI, SCREEN_TETAPAN, SCREEN_COUNT } screen_t;
+typedef enum { EV_INPUT = 0, EV_SYNC_STEP, EV_SYNC_DONE } event_kind_t;
 
 typedef struct {
+    event_kind_t kind;
     bsp_btn_t btn;
     bsp_btn_ev_t event;
-} input_event_t;
+    int value;
+} app_event_t;
 
-// 各外设初始化结果:失败的项在菜单里标 [FAIL] 且不允许进入。
-static bool s_ok[DEMO_COUNT];
+static QueueHandle_t s_queue;
+static lv_obj_t *s_screens[SCREEN_COUNT];
+static screen_t s_screen = SCREEN_PASPORT;
 
-static lv_obj_t *s_menu_scr;
-static lv_obj_t *s_cards[DEMO_COUNT];
-static lv_obj_t *s_rows[DEMO_COUNT];
-static lv_obj_t *s_mascot;
-static demo_navigation_t s_navigation;
-static QueueHandle_t s_input_queue;
-static TaskHandle_t s_input_task;
-static volatile bool s_input_ready;
+static char s_zone[8];
+static solat_month_t s_month;           // data in use (owned by the app task)
+static bool s_have_month;
+static bool s_clock_trusted;
+// Survives esp_restart (not power loss): the RTC clock is still the SNTP one.
+static RTC_NOINIT_ATTR uint32_t s_rtc_trust;
 
-static void menu_refresh(void) {
-    for (size_t i = 0; i < DEMO_COUNT; i++) {
-        lv_label_set_text_fmt(s_rows[i], "%s%s",
-                              DEMOS[i].name,
-                              s_ok[i] ? "" : "  [FAIL]");
-        ui_pixel_set_selected(s_cards[i], i == s_navigation.selected, s_ok[i]);
-        lv_obj_set_style_text_color(s_rows[i],
-            s_ok[i] ? lv_color_hex(UI_INK) : lv_color_hex(0x7A2020), 0);
-    }
+static bool s_sync_running;
+static bool s_resync_after;                 // zone changed while a sync was running
+static int64_t s_last_sync_attempt = -1;    // uptime seconds
+static char s_sync_zone[8];                 // zone handed to the worker
+static solat_month_t s_sync_have;           // snapshot handed to the worker
+static bool s_sync_have_valid;
+static ps_sync_output_t s_sync_out;         // written by the worker before EV_SYNC_DONE
+static char s_last_result[32] = "-";
+static bool s_last_result_warn;
+
+static bool s_sound_on = true;
+static bool s_audio_ok;
+static bool s_skip_next_beep;
+
+static solat_ok_state_t s_ok;
+static solat_idle_t s_idle;
+static bool s_zone_mode;
+static int s_zone_pick = -1;
+
+static char s_message[64];
+static bool s_message_warn;
+static int64_t s_message_until;              // uptime seconds; 0 = sticky
+static bool s_message_dirty = true;
+static bool s_tetapan_dirty = true;
+
+// Last values pushed to the UI, so only changed labels are redrawn.
+static int s_shown_day = -2;
+static int s_shown_next = -2;
+static int s_shown_warning = -1;
+
+static int64_t uptime_ms(void) { return esp_timer_get_time() / 1000; }
+static int64_t uptime_s(void) { return esp_timer_get_time() / 1000000; }
+static int64_t now_unix(void) { return (int64_t)time(NULL); }
+
+static void set_message(const char *text, bool warn, int hold_s) {
+    strlcpy(s_message, text ? text : "", sizeof(s_message));
+    s_message_warn = warn;
+    s_message_until = hold_s > 0 ? uptime_s() + hold_s : 0;
+    s_message_dirty = true;
 }
 
-static void menu_build(void) {
-    s_menu_scr = ui_pixel_screen_create("FoloToy");
+// ---- clock -------------------------------------------------------------------
 
-    for (size_t i = 0; i < DEMO_COUNT; i++) {
-        int x = 11 + (int)(i % 2) * 112;
-        int y = 52 + (int)(i / 2) * 47;
-        s_cards[i] = ui_pixel_panel_create(s_menu_scr, x, y, 102, 40, UI_PAPER);
-        s_rows[i] = lv_label_create(s_cards[i]);
-        lv_obj_set_style_text_font(s_rows[i], &lv_font_montserrat_14, 0);
-        lv_obj_set_style_text_align(s_rows[i], LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_center(s_rows[i]);
-    }
-
-    s_mascot = ui_pixel_mascot_create(s_menu_scr, 101, 242);
-
-    menu_refresh();
-    lv_screen_load(s_menu_scr);
-}
-
-static void enter_menu(void) {
-    menu_build();
-}
-
-static demo_nav_input_t navigation_input(bsp_btn_t btn, bsp_btn_ev_t event) {
-    if (event == BSP_BTN_LONG && btn == BSP_BTN_OK) return DEMO_NAV_INPUT_OK_LONG;
-    if (event != BSP_BTN_CLICK) return DEMO_NAV_INPUT_OTHER;
-    if (btn == BSP_BTN_UP) return DEMO_NAV_INPUT_UP_CLICK;
-    if (btn == BSP_BTN_DOWN) return DEMO_NAV_INPUT_DOWN_CLICK;
-    if (btn == BSP_BTN_OK) return DEMO_NAV_INPUT_OK_CLICK;
-    return DEMO_NAV_INPUT_OTHER;
-}
-
-static void process_input(const input_event_t *input) {
-    demo_nav_input_t nav_input = navigation_input(input->btn, input->event);
-
-    if (s_navigation.active >= 0) {
-        demo_nav_result_t result = demo_navigation_handle(&s_navigation, nav_input, true);
-        const demo_entry_t *demo = &DEMOS[result.index];
-        if (result.action == DEMO_NAV_ACTION_EXIT) {
-            esp_err_t e = demo->stop ? demo->stop() : ESP_OK;
-            if (e != ESP_OK) {
-                ESP_LOGE(TAG, "%s 页面停止失败: %s", demo->name, esp_err_to_name(e));
-                return;
-            }
-            if (!bsp_lvgl_lock(500)) return;
-            demo->exit();
-            demo_navigation_complete_exit(&s_navigation);
-            enter_menu();
-            bsp_lvgl_unlock();
-        } else if (result.action == DEMO_NAV_ACTION_FORWARD) {
-            demo->key(input->btn, input->event);
-        }
+static void clock_init(void) {
+    const int64_t now = now_unix();
+    if (solat_clock_plausible(now)) {
+        s_clock_trusted = s_rtc_trust == RTC_TRUST_MAGIC;
         return;
     }
-
-    if (nav_input == DEMO_NAV_INPUT_OTHER || nav_input == DEMO_NAV_INPUT_OK_LONG) return;
-    if (!bsp_lvgl_lock(500)) return;
-    demo_nav_result_t result = demo_navigation_handle(
-        &s_navigation, nav_input, s_ok[s_navigation.selected]);
-    if (result.action == DEMO_NAV_ACTION_REFRESH) {
-        menu_refresh();
-        ui_pixel_mascot_jump(s_mascot);
-    } else if (result.action == DEMO_NAV_ACTION_ENTER) {
-        const demo_entry_t *demo = &DEMOS[result.index];
-        ui_pixel_mascot_jump(s_mascot);
-        lv_obj_delete(s_menu_scr);
-        s_menu_scr = NULL;
-        s_mascot = NULL;
-        demo->enter();
-        bsp_lvgl_unlock();
-
-        esp_err_t e = demo->start ? demo->start() : ESP_OK;
-        if (e != ESP_OK) {
-            ESP_LOGE(TAG, "%s 页面启动失败: %s", demo->name, esp_err_to_name(e));
-        }
-        return;
+    s_rtc_trust = 0;
+    const int64_t saved = ps_storage_get_clock();
+    if (solat_clock_plausible(saved)) {
+        const struct timeval tv = { .tv_sec = (time_t)saved, .tv_usec = 0 };
+        settimeofday(&tv, NULL);
+        ESP_LOGW(TAG, "clock restored from last saved time (may be behind)");
     }
-    bsp_lvgl_unlock();
+    s_clock_trusted = false;
 }
 
-static void input_task(void *arg) {
+// ---- data ----------------------------------------------------------------------
+
+// Make sure s_month holds the month needed now (from NVS); returns s_have_month.
+static bool ensure_month(int64_t now) {
+    if (!solat_clock_plausible(now)) {
+        s_have_month = false;
+        return false;
+    }
+    int y, m;
+    solat_target_month(s_have_month ? &s_month : NULL, now, &y, &m);
+    if (s_have_month && solat_month_matches(&s_month, s_zone, y, m)) return true;
+    // Keep the current month while it still covers today (e.g. after the last
+    // Isyak, until the next month arrives) -- but only for the same zone.
+    const bool keep = s_have_month && strcmp(s_month.zone, s_zone) == 0 &&
+                      solat_day_index(&s_month, now) >= 0;
+    static solat_month_t loaded;
+    if (ps_storage_load_month(s_zone, y, m, &loaded)) {
+        s_month = loaded;
+        s_have_month = true;
+        s_shown_day = -2;
+        ESP_LOGI(TAG, "loaded %s %04d-%02d from NVS", s_zone, y, m);
+        return true;
+    }
+    if (!keep) {
+        if (s_have_month) s_shown_day = -2;
+        s_have_month = false;
+    }
+    return s_have_month;
+}
+
+// ---- sync worker ---------------------------------------------------------------
+
+static void post(event_kind_t kind, int value) {
+    const app_event_t ev = { .kind = kind, .value = value };
+    (void)xQueueSend(s_queue, &ev, pdMS_TO_TICKS(100));
+}
+
+static void on_sync_step(ps_sync_step_t step) { post(EV_SYNC_STEP, (int)step); }
+
+static void sync_task(void *arg) {
     (void)arg;
-    input_event_t input;
-    for (;;) {
-        if (xQueueReceive(s_input_queue, &input, portMAX_DELAY) == pdTRUE) {
-            process_input(&input);
+    ps_sync_run(s_sync_zone, s_sync_have_valid ? &s_sync_have : NULL, on_sync_step, &s_sync_out);
+    post(EV_SYNC_DONE, (int)s_sync_out.result);
+    vTaskDelete(NULL);
+}
+
+static void start_sync(void) {
+    if (s_sync_running) return;
+    s_last_sync_attempt = uptime_s();
+    strlcpy(s_sync_zone, s_zone, sizeof(s_sync_zone));
+    s_sync_have_valid = s_have_month && strcmp(s_month.zone, s_zone) == 0;
+    if (s_sync_have_valid) s_sync_have = s_month;
+    s_sync_running = true;
+    if (xTaskCreate(sync_task, "ps_sync", SYNC_STACK, NULL, 4, NULL) != pdPASS) {
+        s_sync_running = false;
+        set_message("MEMORI TIDAK CUKUP.\nCUBA LAGI NANTI.", true, MESSAGE_HOLD_S);
+    }
+}
+
+static void on_sync_step_event(ps_sync_step_t step) {
+    static const char *const TEXT[] = {
+        [PS_STEP_WIFI] = "MENYAMBUNG WI-FI...",
+        [PS_STEP_TIME] = "MENYEGERAK JAM...",
+        [PS_STEP_DOWNLOAD] = "MUAT TURUN WAKTU SOLAT...",
+    };
+    if ((unsigned)step < sizeof(TEXT) / sizeof(TEXT[0])) set_message(TEXT[step], false, 0);
+}
+
+static void set_last_result(const char *text, bool warn) {
+    strlcpy(s_last_result, text, sizeof(s_last_result));
+    s_last_result_warn = warn;
+    s_tetapan_dirty = true;
+}
+
+static void on_sync_done(void) {
+    s_sync_running = false;
+    const ps_sync_output_t *out = &s_sync_out;
+    if (out->time_synced) {
+        s_clock_trusted = true;
+        s_rtc_trust = RTC_TRUST_MAGIC;
+        (void)ps_storage_set_clock(now_unix());
+    }
+    const char *fallback = s_have_month ? "GUNA DATA SIMPANAN." : "TIADA DATA SIMPANAN.";
+    char msg[64];
+    switch (out->result) {
+    case PS_SYNC_OK: {
+        const esp_err_t err = ps_storage_save_month(&out->month);
+        if (err != ESP_OK) ESP_LOGW(TAG, "save failed: %s", esp_err_to_name(err));
+        (void)ps_storage_set_last_sync(now_unix());
+        if (strcmp(out->month.zone, s_zone) == 0) {
+            s_have_month = false;             // reload: picks the month needed now
+            ensure_month(now_unix());
+            if (!s_have_month) {              // NVS failed: use the download directly
+                s_month = out->month;
+                s_have_month = true;
+            }
+            s_shown_day = -2;
+        }
+        set_message("SEGERAK BERJAYA", false, MESSAGE_HOLD_S);
+        set_last_result("BERJAYA", false);
+        break;
+    }
+    case PS_SYNC_NO_CONFIG:
+        snprintf(msg, sizeof(msg), "WI-FI BELUM DITETAPKAN.\n%s", fallback);
+        set_last_result("GAGAL: TIADA WI-FI", true);
+        break;
+    case PS_SYNC_WIFI_FAIL:
+        snprintf(msg, sizeof(msg), "TIADA INTERNET.\n%s", fallback);
+        set_last_result("GAGAL: TIADA INTERNET", true);
+        break;
+    case PS_SYNC_HTTP_FAIL:
+        snprintf(msg, sizeof(msg), "PELAYAN TIDAK DAPAT\nDIHUBUNGI. %s",
+                 s_have_month ? "GUNA SIMPANAN." : "CUBA LAGI.");
+        set_last_result("GAGAL: PELAYAN", true);
+        break;
+    case PS_SYNC_BAD_DATA:
+        snprintf(msg, sizeof(msg), "DATA PELAYAN ROSAK.\n%s", fallback);
+        set_last_result("GAGAL: DATA ROSAK", true);
+        break;
+    case PS_SYNC_NO_CLOCK:
+    default:
+        snprintf(msg, sizeof(msg), "JAM BELUM DIKETAHUI.\nCUBA LAGI NANTI.");
+        set_last_result("GAGAL: TIADA JAM", true);
+        break;
+    }
+    if (out->result != PS_SYNC_OK) {
+        ESP_LOGW(TAG, "sync result %d", (int)out->result);
+        set_message(msg, true, MESSAGE_HOLD_S * 2);
+    }
+    if (s_resync_after) {
+        s_resync_after = false;
+        start_sync();
+    }
+}
+
+// ---- UI refresh ----------------------------------------------------------------
+
+static void show_day(int day_index) {
+    if (!s_have_month || day_index < 0 || day_index >= s_month.days) {
+        ui_solat_set_header("TARIKH --", "HIJRAH --", s_zone);
+        ui_solat_set_times(NULL);
+        return;
+    }
+    const solat_day_t *d = &s_month.day[day_index];
+    solat_civil_t c;
+    solat_civil_from_unix(d->times[SOLAT_ZOHOR], &c);
+    char masihi[32], hijri[32];
+    snprintf(masihi, sizeof(masihi), "%s %d %s %d", solat_weekday_name(c.wday), c.day,
+             solat_month_name_short(c.month), c.year);
+    solat_hijri_t h = { d->hijri_year, d->hijri_month, d->hijri_day };
+    if (h.year == 0) h = solat_hijri_from_civil(c.year, c.month, c.day);   // fallback
+    snprintf(hijri, sizeof(hijri), "%d %s %dH", h.day, solat_hijri_month_name(h.month), h.year);
+    ui_solat_set_header(masihi, hijri, s_zone);
+
+    char buf[SOLAT_COUNT][8];
+    const char *times[SOLAT_COUNT];
+    for (int i = 0; i < SOLAT_COUNT; i++) {
+        solat_format_time12(d->times[i], buf[i], sizeof(buf[i]));
+        times[i] = buf[i];
+    }
+    ui_solat_set_times(times);
+}
+
+static void show_tetapan(void) {
+    const int z = s_zone_mode ? s_zone_pick : solat_zone_find(s_zone);
+    if (z >= 0) {
+        ui_tetapan_set_zone(SOLAT_ZONES[z].code, SOLAT_ZONES[z].state, SOLAT_ZONES[z].area,
+                            s_zone_mode);
+    } else {
+        ui_tetapan_set_zone(s_zone, "", "", s_zone_mode);
+    }
+    char when[32] = "BELUM PERNAH";
+    const int64_t last = ps_storage_get_last_sync();
+    if (solat_clock_plausible(last)) {
+        solat_civil_t c;
+        solat_civil_from_unix(last, &c);
+        char t[8];
+        solat_format_time12((uint32_t)last, t, sizeof(t));
+        snprintf(when, sizeof(when), "%d %s %d %s %s", c.day, solat_month_name_short(c.month),
+                 c.year, t, c.hour < 12 ? "PG" : "PTG");
+    }
+    ui_tetapan_set_sync(when, s_sync_running ? "SEDANG SEGERAK..." : s_last_result,
+                        !s_sync_running && s_last_result_warn);
+    ui_tetapan_set_sound(s_sound_on);
+}
+
+// Idle message when nothing more important is showing.
+static void idle_message(int64_t now) {
+    if (s_sync_running) return;
+    if (s_message_until && uptime_s() < s_message_until) return;
+    const char *text = "";
+    bool warn = false;
+    if (!solat_clock_plausible(now)) { text = "JAM BELUM DIKETAHUI.\nTEKAN OK UNTUK SEGERAK."; warn = true; }
+    else if (!s_have_month) { text = "TIADA DATA BULAN INI.\nTEKAN OK UNTUK SEGERAK."; warn = true; }
+    else if (!s_clock_trusted) { text = "MASA BELUM TEPAT"; warn = true; }
+    if (strcmp(text, s_message) != 0 || warn != s_message_warn) set_message(text, warn, 0);
+}
+
+// Called once per second (and after events) with the LVGL lock held.
+static void refresh(int64_t now) {
+    const solat_month_t *m = s_have_month ? &s_month : NULL;
+    const solat_next_t next = m ? solat_find_next(m, now) : (solat_next_t){ .found = false };
+    const int64_t left = next.found ? (int64_t)next.time - now : -1;
+    const bool warning = next.found && solat_is_warning(left);
+    // The list shows the day of the next prayer: after Isyak it moves to tomorrow.
+    const int day = next.found ? next.day_index : (m ? solat_day_index(m, now) : -1);
+    const int next_key = next.found ? next.day_index * SOLAT_COUNT + (int)next.id : -1;
+
+    if (day != s_shown_day) {
+        show_day(day);
+        s_shown_day = day;
+        s_shown_next = -2;
+    }
+    if (next_key != s_shown_next || (int)warning != s_shown_warning) {
+        if (next.found) {
+            char t[8];
+            solat_format_time12(next.time, t, sizeof(t));
+            ui_pasport_set_next(solat_name(next.id), t);
+        } else {
+            ui_pasport_set_next(NULL, NULL);
+        }
+        ui_solat_set_next(next.found ? (int)next.id : -1, warning);
+        s_shown_next = next_key;
+    }
+    // Only the countdown label changes every second.
+    char cd[12];
+    if (next.found) solat_format_countdown(left, cd, sizeof(cd));
+    else snprintf(cd, sizeof(cd), "--:--:--");
+    ui_pasport_set_countdown(cd, warning);
+    s_shown_warning = warning;
+
+    idle_message(now);
+    if (s_message_dirty) {
+        ui_pasport_set_message(s_message, s_message_warn);
+        s_message_dirty = false;
+    }
+    if (s_tetapan_dirty) {
+        show_tetapan();
+        s_tetapan_dirty = false;
+    }
+}
+
+// ---- TANYA GEE -----------------------------------------------------------------
+
+static bool s_ai_dirty = true;
+static uint32_t s_ai_seq;
+static int s_ai_state_key = -1;
+static uint8_t s_ai_bars[UI_AI_BARS];
+static int64_t s_ai_bar_ms;
+static int s_ai_tick;
+
+// Prayer summary that the xiaozhi agent can read through the device's MCP tool.
+static void update_ai_context(int64_t now) {
+    if (!s_have_month || !solat_clock_plausible(now)) {
+        ps_xz_set_context("Tiada data waktu solat pada peranti (belum segerak).");
+        return;
+    }
+    const solat_next_t next = solat_find_next(&s_month, now);
+    const int day = solat_day_index(&s_month, now);
+    if (day < 0) {
+        ps_xz_set_context("Tiada data waktu solat untuk hari ini.");
+        return;
+    }
+    const solat_day_t *d = &s_month.day[day];
+    solat_civil_t c;
+    solat_civil_from_unix(now, &c);
+    solat_hijri_t h = { d->hijri_year, d->hijri_month, d->hijri_day };
+    if (h.year == 0) h = solat_hijri_from_civil(c.year, c.month, c.day);
+    const int z = solat_zone_find(s_zone);
+    char clock[8];
+    solat_format_time12((uint32_t)now, clock, sizeof(clock));
+    char ctx[480];
+    int n = snprintf(ctx, sizeof(ctx),
+                     "Zon JAKIM %s (%s: %s). %s %d %s %d / %d %s %dH. Jam sekarang %s %s. ",
+                     s_zone, z >= 0 ? SOLAT_ZONES[z].state : "", z >= 0 ? SOLAT_ZONES[z].area : "",
+                     solat_weekday_name(c.wday), c.day, solat_month_name_short(c.month), c.year,
+                     h.day, solat_hijri_month_name(h.month), h.year, clock,
+                     c.hour < 12 ? "pagi" : "petang/malam");
+    for (int i = 0; i < SOLAT_COUNT && n > 0 && n < (int)sizeof(ctx); i++) {
+        char t[8];
+        solat_format_time12(d->times[i], t, sizeof(t));
+        solat_civil_t tc;
+        solat_civil_from_unix(d->times[i], &tc);
+        n += snprintf(ctx + n, sizeof(ctx) - n, "%s %s %s%s", solat_name((solat_id_t)i), t,
+                      tc.hour < 12 ? "pagi" : "petang", i + 1 < SOLAT_COUNT ? ", " : ". ");
+    }
+    if (next.found && n > 0 && n < (int)sizeof(ctx)) {
+        char t[8], left[16];
+        solat_format_time12(next.time, t, sizeof(t));
+        solat_format_countdown((int64_t)next.time - now, left, sizeof(left));
+        snprintf(ctx + n, sizeof(ctx) - n, "Seterusnya %s pada %s, lagi %s (jam:minit:saat).",
+                 solat_name(next.id), t, left);
+    }
+    ps_xz_set_context(ctx);
+}
+
+static const char *ai_error_text(ps_xz_err_t err, const char **detail) {
+    switch (err) {
+    case PS_XZ_ERR_NO_WIFI_CONFIG:
+        *detail = "Wi-Fi belum ditetapkan. Masukkan SSID dan kata laluan melalui idf.py "
+                  "menuconfig (Pasport Solat), kemudian flash semula.";
+        return "TIADA WI-FI\nSET DALAM\nMENUCONFIG";
+    case PS_XZ_ERR_NO_WIFI:
+        *detail = "Tidak dapat menyambung ke Wi-Fi. Semak nama dan kata laluan Wi-Fi (2.4 GHz).";
+        return "WI-FI GAGAL\nCUBA LAGI\nSEBENTAR";
+    case PS_XZ_ERR_CHECKIN:
+        *detail = "Pelayan xiaozhi.me tidak dapat dihubungi. Semak internet, kemudian tahan OK.";
+        return "XIAOZHI\nTIDAK DAPAT\nDIHUBUNGI";
+    case PS_XZ_ERR_SERVER:
+        *detail = "Sambungan ke ejen terputus. Tahan OK untuk cuba lagi.";
+        return "SAMBUNGAN\nTERPUTUS\nTAHAN OK";
+    case PS_XZ_ERR_AUDIO:
+        *detail = "Audio sedang digunakan. Cuba lagi.";
+        return "AUDIO SIBUK\nCUBA LAGI";
+    case PS_XZ_ERR_TOO_SHORT:
+        *detail = "Tahan OK sepanjang anda bercakap, kemudian lepaskan.";
+        return "TERLALU\nSINGKAT\nTAHAN LAMA";
+    case PS_XZ_ERR_NO_MEM:
+        *detail = "Memori tidak cukup untuk ejen suara. Mulakan semula peranti.";
+        return "MEMORI\nTIDAK CUKUP";
+    case PS_XZ_ERR_NO_ANSWER:
+        *detail = "Tiada jawapan daripada ejen. Tahan OK dan tanya sekali lagi.";
+        return "TIADA\nJAWAPAN\nCUBA LAGI";
+    default:
+        *detail = "";
+        return "RALAT";
+    }
+}
+
+// Called about every 50 ms on the TANYA GEE screen, LVGL lock held.
+static void refresh_ai(int64_t ms) {
+    ps_xz_status_t st;
+    ps_xz_get_status(&st);
+    const bool tick = ms - s_ai_bar_ms >= 100;
+    if (tick) {
+        s_ai_bar_ms = ms;
+        s_ai_tick++;
+    }
+
+    // State box.
+    static const char *const dots[] = { "", ".", "..", "..." };
+    char state[48];
+    uint32_t color = PX_ACCENT;
+    const char *detail = NULL;
+    int key = (int)st.state * 16 + (int)st.err;
+    switch (st.state) {
+    case PS_XZ_OFF:
+    case PS_XZ_CONNECTING:
+        snprintf(state, sizeof(state), "MENYAMBUNG%s", dots[(s_ai_tick / 4) % 4]);
+        color = PX_ACCENT2;
+        key += 1000 * ((s_ai_tick / 4) % 4);
+        break;
+    case PS_XZ_ACTIVATING: {
+        char code[16];
+        xz_format_code(code, sizeof(code), st.code);
+        snprintf(state, sizeof(state), "KOD AKTIF:\n%s\nXIAOZHI.ME", code[0] ? code : "------");
+        color = PX_ACCENT2;
+        break;
+    }
+    case PS_XZ_READY:
+        snprintf(state, sizeof(state), "SEDIA!\nTAHAN OK\nUNTUK CAKAP");
+        break;
+    case PS_XZ_LISTENING:
+        snprintf(state, sizeof(state), "MENDENGAR...\nLEPAS OK\nBILA SIAP");
+        color = PX_WARN;
+        break;
+    case PS_XZ_THINKING:
+        snprintf(state, sizeof(state), "BERFIKIR%s", dots[(s_ai_tick / 3) % 4]);
+        color = PX_ACCENT2;
+        key += 1000 * ((s_ai_tick / 3) % 4);
+        break;
+    case PS_XZ_SPEAKING:
+        snprintf(state, sizeof(state), "NEX AI\nBERCAKAP\nOK: CELAH");
+        break;
+    case PS_XZ_ERROR:
+    default:
+        snprintf(state, sizeof(state), "%s", ai_error_text(st.err, &detail));
+        color = PX_WARN;
+        break;
+    }
+    // NEX AI robot: a pose for each state, changing every ~0.8-1.2 s.
+    static const nex_face_t idle[] = { NEX_FACE_IDLE, NEX_FACE_IDLE, NEX_FACE_IDLE2 };
+    static const nex_face_t think[] = { NEX_FACE_THINK1, NEX_FACE_THINK2 };
+    static const nex_face_t speak[] = { NEX_FACE_SPEAK1, NEX_FACE_SPEAK2, NEX_FACE_SPEAK3 };
+    static const nex_face_t connect[] = { NEX_FACE_CONNECT1, NEX_FACE_CONNECT2 };
+    const uint32_t step = s_ai_tick / 8;                      // 100 ms ticks
+    nex_face_t face;
+    switch (st.state) {
+    case PS_XZ_OFF:
+    case PS_XZ_CONNECTING:
+    case PS_XZ_ACTIVATING: face = connect[step % 2]; break;
+    case PS_XZ_LISTENING:  face = NEX_FACE_LISTEN; break;
+    case PS_XZ_THINKING:   face = think[step % 2]; break;
+    case PS_XZ_SPEAKING:   face = speak[(s_ai_tick / 12) % 3]; break;
+    case PS_XZ_READY:
+        // A happy pose for the first answer-free moments, then a calm blink.
+        face = st.answer[0] ? idle[(s_ai_tick / 10) % 3] : NEX_FACE_HAPPY;
+        if (!st.answer[0] && (s_ai_tick / 20) % 2) face = idle[(s_ai_tick / 10) % 3];
+        break;
+    case PS_XZ_ERROR:
+    default:               face = NEX_FACE_ERROR; break;
+    }
+    ui_ai_set_face(face);
+
+    const bool state_changed = key != s_ai_state_key;
+    if (s_ai_dirty || state_changed) {
+        ui_ai_set_state(state, color);
+        s_ai_state_key = key;
+    }
+
+    // Text box.
+    if (s_ai_dirty || st.text_seq != s_ai_seq || state_changed) {
+        s_ai_seq = st.text_seq;
+        if (st.state == PS_XZ_ACTIVATING) {
+            char code[16], text[200];
+            xz_format_code(code, sizeof(code), st.code);
+            snprintf(text, sizeof(text),
+                     "Peranti baru! Buka xiaozhi.me, pilih ejen anda, tekan Tambah Peranti dan "
+                     "masukkan kod %s.", code);
+            ui_ai_set_text("", text);
+        } else if (detail && *detail && !st.answer[0]) {
+            ui_ai_set_text(st.question, detail);
+        } else {
+            ui_ai_set_text(st.question, st.answer);
+        }
+        // Newest words stay visible while GEE answers.
+        ui_ai_set_scroll(st.state == PS_XZ_SPEAKING || st.state == PS_XZ_THINKING ||
+                         st.state == PS_XZ_READY ? 100 : 0);
+    }
+
+    // Pixel waveform: a history of loudness, one bar per 100 ms.
+    if (tick || s_ai_dirty) {
+        memmove(s_ai_bars, s_ai_bars + 1, UI_AI_BARS - 1);
+        uint8_t v = 0;
+        if (st.state == PS_XZ_LISTENING || st.state == PS_XZ_SPEAKING) {
+            v = (uint8_t)st.level;
+        } else if (st.state == PS_XZ_THINKING || st.state == PS_XZ_CONNECTING) {
+            v = (s_ai_tick % UI_AI_BARS) == 0 ? 60 : 0;      // a pulse that walks along
+        }
+        s_ai_bars[UI_AI_BARS - 1] = v;
+        ui_ai_set_bars(s_ai_bars, color);
+    }
+    s_ai_dirty = false;
+}
+
+// ---- actions -------------------------------------------------------------------
+
+static void go_screen(screen_t screen) {
+    if (s_screen == SCREEN_AI && screen != SCREEN_AI) ps_xz_enable(false);
+    if (screen == SCREEN_AI && s_screen != SCREEN_AI) {
+        ps_xz_enable(true);
+        s_ai_dirty = true;
+    }
+    s_screen = screen;
+    lv_screen_load(s_screens[s_screen]);
+}
+
+static void action_sync(void) {
+    if (s_sync_running) {
+        set_message("SEGERAK SEDANG BERJALAN...", false, MESSAGE_HOLD_S);
+        return;
+    }
+    start_sync();
+    s_tetapan_dirty = true;
+}
+
+static void action_silence(void) {
+    if (ps_audio_playing()) {
+        ps_audio_stop();
+        set_message("BUNYI DIHENTIKAN", false, MESSAGE_HOLD_S);
+    } else if (!s_sound_on) {
+        set_message("BUNYI SUDAH DIMATIKAN", false, MESSAGE_HOLD_S);
+    } else {
+        s_skip_next_beep = !s_skip_next_beep;
+        set_message(s_skip_next_beep ? "BEEP SETERUSNYA\nAKAN DISENYAPKAN"
+                                     : "BEEP SETERUSNYA\nAKAN BERBUNYI", false, MESSAGE_HOLD_S);
+    }
+}
+
+static void action_toggle_sound(void) {
+    s_sound_on = !s_sound_on;
+    (void)ps_storage_set_sound(s_sound_on);
+    if (!s_sound_on) ps_audio_stop();
+    s_tetapan_dirty = true;
+}
+
+static void zone_mode_enter(void) {
+    s_zone_mode = true;
+    s_zone_pick = solat_zone_find(s_zone);
+    if (s_zone_pick < 0) s_zone_pick = 0;
+    go_screen(SCREEN_TETAPAN);
+    s_tetapan_dirty = true;
+}
+
+static void zone_mode_confirm(void) {
+    s_zone_mode = false;
+    s_tetapan_dirty = true;
+    const char *code = SOLAT_ZONES[s_zone_pick].code;
+    if (strcmp(code, s_zone) == 0) return;
+    strlcpy(s_zone, code, sizeof(s_zone));
+    (void)ps_storage_set_zone(s_zone);
+    ui_pasport_set_zone(s_zone);
+    ESP_LOGI(TAG, "zone -> %s", s_zone);
+    s_have_month = false;
+    s_shown_day = -2;
+    if (!ensure_month(now_unix())) {
+        if (s_sync_running) s_resync_after = true;
+        else start_sync();
+    }
+}
+
+static void handle_input(const app_event_t *in) {
+    const int64_t ms = uptime_ms();
+    const bsp_btn_ev_t ev = in->event;
+
+    if (s_zone_mode) {
+        if (ev == BSP_BTN_CLICK && in->btn == BSP_BTN_UP) {
+            s_zone_pick = solat_zone_step(s_zone_pick, -1);
+            s_tetapan_dirty = true;
+        } else if (ev == BSP_BTN_CLICK && in->btn == BSP_BTN_DOWN) {
+            s_zone_pick = solat_zone_step(s_zone_pick, 1);
+            s_tetapan_dirty = true;
+        } else if (ev == BSP_BTN_CLICK && in->btn == BSP_BTN_OK) {
+            zone_mode_confirm();
+        } else if (ev == BSP_BTN_LONG && in->btn == BSP_BTN_OK) {
+            s_zone_mode = false;                  // cancel
+            s_tetapan_dirty = true;
+        }
+        return;
+    }
+
+    if (s_screen == SCREEN_AI) {
+        if (in->btn == BSP_BTN_OK) {
+            if (ev == BSP_BTN_PRESS) ps_xz_talk_begin();
+            else if (ev == BSP_BTN_RELEASE) ps_xz_talk_end();
+            return;                               // click/double/long mean nothing here
+        }
+        if (in->btn == BSP_BTN_DOWN && ev == BSP_BTN_LONG) {
+            ps_xz_new_chat();
+            return;
         }
     }
+
+    switch (in->btn) {
+    case BSP_BTN_UP:
+        if (ev == BSP_BTN_CLICK) go_screen((screen_t)((s_screen + SCREEN_COUNT - 1) % SCREEN_COUNT));
+        break;
+    case BSP_BTN_DOWN:
+        if (ev == BSP_BTN_CLICK) go_screen((screen_t)((s_screen + 1) % SCREEN_COUNT));
+        else if (ev == BSP_BTN_LONG && s_screen == SCREEN_TETAPAN) action_toggle_sound();
+        break;
+    case BSP_BTN_OK:
+        if (ev == BSP_BTN_CLICK) {
+            if (solat_ok_on_click(&s_ok, ms) == SOLAT_OK_DOUBLE) action_silence();
+        } else if (ev == BSP_BTN_DOUBLE) {
+            if (solat_ok_on_double(&s_ok) == SOLAT_OK_DOUBLE) action_silence();
+        } else if (ev == BSP_BTN_LONG) {
+            solat_ok_cancel(&s_ok);
+            zone_mode_enter();
+        }
+        break;
+    default:
+        break;
+    }
 }
 
-static esp_err_t input_dispatch_init(void) {
-    s_input_queue = xQueueCreate(INPUT_QUEUE_DEPTH, sizeof(input_event_t));
-    if (!s_input_queue) return ESP_ERR_NO_MEM;
-    if (xTaskCreate(input_task, "demo_input", 4096, NULL, 5, &s_input_task) != pdPASS) {
-        vQueueDelete(s_input_queue);
-        s_input_queue = NULL;
-        return ESP_ERR_NO_MEM;
+// Beep (and wake the screen) when a prayer time starts.
+static void check_prayer_entry(int64_t prev_now, int64_t now) {
+    if (!s_have_month || prev_now < 0) return;
+    const int id = solat_entered(&s_month, prev_now, now);
+    if (id < 0 || !solat_is_waktu((solat_id_t)id)) return;
+    char msg[40];
+    snprintf(msg, sizeof(msg), "MASUK WAKTU %s", solat_name((solat_id_t)id));
+    set_message(msg, false, 60);
+    if (solat_idle_wake(&s_idle, uptime_ms())) bsp_display_backlight(BACKLIGHT_ON);
+    if (!s_sound_on || !s_audio_ok) return;
+    if (s_skip_next_beep) {
+        s_skip_next_beep = false;
+        return;
     }
-    return ESP_OK;
+    ps_audio_beep();
 }
 
-static void input_dispatch_deinit(void) {
-    s_input_ready = false;
-    if (s_input_task) {
-        vTaskDelete(s_input_task);
-        s_input_task = NULL;
-    }
-    if (s_input_queue) {
-        vQueueDelete(s_input_queue);
-        s_input_queue = NULL;
+// ---- app task ------------------------------------------------------------------
+
+static void app_task(void *arg) {
+    (void)arg;
+    int64_t last_second = -1;
+    int64_t prev_now = -1;
+    int64_t next_clock_save = uptime_s() + CLOCK_SAVE_PERIOD_S;
+    int battery_countdown = 0;
+    bool wifi_shown = false;
+    int last_soc = -1;
+    app_event_t ev;
+    for (;;) {
+        bool redraw = false;
+        if (xQueueReceive(s_queue, &ev, pdMS_TO_TICKS(50)) == pdTRUE) {
+            // Screen off after 30 s: any button (OK included) turns it back on, and that
+            // press does nothing else. Checked before the LVGL lock so a busy redraw can
+            // never swallow the wake-up.
+            bool woke = false;
+            if (ev.kind == EV_INPUT &&
+                solat_idle_on_button(&s_idle, ev.event == BSP_BTN_RELEASE, uptime_ms())) {
+                bsp_display_backlight(BACKLIGHT_ON);
+                woke = true;
+            }
+            if (ev.kind == EV_INPUT && !woke) {
+                if (bsp_lvgl_lock(1000)) {          // input may switch screens
+                    handle_input(&ev);
+                    bsp_lvgl_unlock();
+                } else {
+                    ESP_LOGW(TAG, "button %d dropped: display busy", (int)ev.btn);
+                }
+            }
+            if (ev.kind == EV_SYNC_STEP) on_sync_step_event((ps_sync_step_t)ev.value);
+            else if (ev.kind == EV_SYNC_DONE) on_sync_done();
+            redraw = true;
+        }
+        const int64_t ms = uptime_ms();
+        if (solat_ok_poll(&s_ok, ms) == SOLAT_OK_SINGLE) {
+            action_sync();
+            redraw = true;
+        }
+        if (ps_xz_busy()) {
+            if (solat_idle_wake(&s_idle, ms)) bsp_display_backlight(BACKLIGHT_ON);
+        } else if (solat_idle_poll(&s_idle, ms)) {
+            bsp_display_backlight(BACKLIGHT_DIM);
+        }
+        if (s_screen == SCREEN_AI && bsp_lvgl_lock(100)) {
+            refresh_ai(ms);
+            bsp_lvgl_unlock();
+        }
+
+        const int64_t now = now_unix();
+        if (now == last_second && !redraw) continue;
+        if (now != last_second) {
+            last_second = now;
+            check_prayer_entry(prev_now, now);
+            prev_now = now;
+            if (now % 30 == 0 || s_screen == SCREEN_AI) update_ai_context(now);
+
+            // Data upkeep (NVS reads; the worker only uses its own snapshot).
+            if (!s_sync_running) {
+                const bool have = ensure_month(now);
+                // Sync when data is missing, or once the clock is only a restored guess.
+                // Not on TANYA GEE: two TLS sessions at once do not fit in RAM.
+                if (s_screen != SCREEN_AI &&
+                    solat_auto_sync_due(have && s_clock_trusted, uptime_s(), s_last_sync_attempt)) {
+                    start_sync();
+                    s_tetapan_dirty = true;
+                }
+            }
+            if (uptime_s() >= next_clock_save) {
+                if (solat_clock_plausible(now)) (void)ps_storage_set_clock(now);
+                next_clock_save = uptime_s() + CLOCK_SAVE_PERIOD_S;
+            }
+            if (--battery_countdown <= 0) {
+                last_soc = bsp_battery_soc();     // I2C read: outside the LVGL lock
+                battery_countdown = BATTERY_PERIOD_S;
+                wifi_shown = !(s_sync_running || ps_wifi_connected());   // force a redraw
+            }
+        }
+        if (!bsp_lvgl_lock(200)) continue;
+        refresh(now);
+        const bool wifi_on = s_sync_running || ps_wifi_connected();
+        if (wifi_shown != wifi_on) {
+            ui_pasport_set_status(last_soc, wifi_on);
+            wifi_shown = wifi_on;
+            s_tetapan_dirty = true;
+        }
+        bsp_lvgl_unlock();
     }
 }
 
-// Waking from deep sleep by key reboots the chip while that key is still held: the
-// button component starts a few hundred milliseconds later, registers a press that
-// is already down, and grades it a long press once it has been down for its
-// threshold (500 ms here), so an unintended action fires almost immediately. Drop
-// key actions until that press comes up; the deadline is only a safety net so a
-// stuck key cannot leave the pad dead. The state machine lives in key_guard.h so it
-// can be unit-tested without the rest of the demo.
-#define KEY_GUARD_MAX_US (10LL * 1000 * 1000)
-static key_guard_t s_key_guard;
-
-// button callbacks run on the shared esp_timer task; enqueue only and return immediately.
+// Runs on the shared esp_timer task: enqueue only, never block.
 static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user) {
     (void)user;
-    // Consume the guard before the readiness check: a release can arrive after the
-    // post-init voltage sample but before input dispatch is ready, and dropping it
-    // here would leave the guard armed to swallow the next real press.
-    const bool was_armed = s_key_guard.armed;
-    if (key_guard_consume(&s_key_guard, ev == BSP_BTN_RELEASE, esp_timer_get_time())) {
-        // The release and the deadline both arrive on this task; log the disarm
-        // transition once it happens.
-        if (was_armed && !s_key_guard.armed) {
-            ESP_LOGI(TAG, "唤醒键已松手,按键恢复响应");
-        }
-        return;
-    }
-    if (!s_input_ready || !s_input_queue) return;
-    const input_event_t input = { .btn = btn, .event = ev };
-    (void)xQueueSend(s_input_queue, &input, 0);
+    if (!s_queue) return;
+    const app_event_t e = { .kind = EV_INPUT, .btn = btn, .event = ev };
+    (void)xQueueSend(s_queue, &e, 0);
 }
 
 void app_main(void) {
-    ESP_LOGI(TAG, "FoloToy AI Passport BSP demo 启动");
-    const uint32_t wake_causes = esp_sleep_get_wakeup_causes();
-    if (wake_causes & ~(1u << ESP_SLEEP_WAKEUP_UNDEFINED)) {
-        ESP_LOGI(TAG, "休眠唤醒原因位图: 0x%02x", (unsigned)wake_causes);
-    }
-    // 按键唤醒时,那颗键在整个启动期间还按着。先挡住它的动作(见 on_key)。
-    if (wake_causes & (1u << ESP_SLEEP_WAKEUP_GPIO)) {
-        key_guard_arm(&s_key_guard, esp_timer_get_time(), KEY_GUARD_MAX_US);
-        ESP_LOGI(TAG, "按键唤醒:先屏蔽按键动作,直到那颗键松手");
-    }
+    ESP_LOGI(TAG, "Pasport Solat bermula");
+    ps_storage_init();
+    ps_wifi_init();
+    if (!ps_xz_init()) ESP_LOGE(TAG, "voice agent unavailable");
+    ps_storage_get_zone(s_zone, sizeof(s_zone), CONFIG_PS_ZONE_DEFAULT);
+    if (solat_zone_find(s_zone) < 0) strlcpy(s_zone, "SBH07", sizeof(s_zone));
+    s_sound_on = ps_storage_get_sound();
+    clock_init();
+    ensure_month(now_unix());
+    ESP_LOGI(TAG, "zone=%s data=%d clock_trusted=%d sound=%d", s_zone, s_have_month,
+             s_clock_trusted, s_sound_on);
 
     bsp_i2c_init();
-    bsp_i2c_scan();
-
-    // 屏幕是本 demo 的 UI 载体,失败就没有菜单可言 —— 打清楚日志后退出,
-    // 不做"串口菜单"降级(那会让本文件复杂一倍,违背参考示例的初衷)。
     if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {
-        ESP_LOGE(TAG, "显示/LVGL 初始化失败,demo 无法继续。"
-                      "检查 SPI 接线(MOSI=%d SCLK=%d CS=%d DC=%d BL=%d)",
-                 BSP_LCD_MOSI, BSP_LCD_SCLK, BSP_LCD_CS, BSP_LCD_DC, BSP_LCD_BL);
+        ESP_LOGE(TAG, "display/LVGL init failed; cannot continue");
         return;
     }
-    bsp_display_backlight(100);
+    bsp_display_backlight(BACKLIGHT_ON);
+    if (bsp_battery_init() != ESP_OK) ESP_LOGW(TAG, "battery gauge unavailable");
+    s_audio_ok = ps_audio_init() == ESP_OK;
+    solat_idle_init(&s_idle, uptime_ms());
 
-    demo_navigation_init(&s_navigation, DEMO_COUNT);
+    if (!bsp_lvgl_lock(1000)) return;
+    s_screens[SCREEN_PASPORT] = ui_pasport_create();
+    s_screens[SCREEN_SOLAT] = ui_solat_create();
+    s_screens[SCREEN_AI] = ui_ai_create();
+    s_screens[SCREEN_TETAPAN] = ui_tetapan_create();
+    ui_pasport_set_zone(s_zone);
+    ui_pasport_set_status(-1, false);
+    refresh(now_unix());
+    lv_screen_load(s_screens[SCREEN_PASPORT]);
+    bsp_lvgl_unlock();
 
-    // 其余外设单项失败不阻塞:菜单里标 [FAIL],其他项照常可测。
-    s_ok[0] = true;                                   // Display 已确认可用
-    esp_err_t input_err = input_dispatch_init();
-    esp_err_t button_err = input_err == ESP_OK
-                         ? bsp_button_init(on_key, NULL)
-                         : ESP_ERR_INVALID_STATE;
-    s_ok[1] = input_err == ESP_OK && button_err == ESP_OK;
-    if (input_err != ESP_OK) {
-        ESP_LOGE(TAG, "按键事件任务创建失败: %s", esp_err_to_name(input_err));
-    } else if (button_err != ESP_OK) {
-        ESP_LOGE(TAG, "按键初始化失败: %s", esp_err_to_name(button_err));
-        input_dispatch_deinit();
-    } else if (s_key_guard.armed) {
-        // 若唤醒键在按键驱动启动前就已松手,组件不会产生 release 事件,守卫会一直
-        // 拦到兜底。初始化完成后按真实电压同步一次:已松手立即撤防。
-        const bool released = bsp_button_read_mv() >= BSP_BTN_MV_RELEASED_MIN;
-        key_guard_sync_released(&s_key_guard, released);
-        if (!s_key_guard.armed) {
-            ESP_LOGI(TAG, "唤醒键在按键驱动启动前已松手,提前撤防");
-        }
+    s_queue = xQueueCreate(EVENT_QUEUE_DEPTH, sizeof(app_event_t));
+    if (!s_queue || xTaskCreate(app_task, "ps_app", 5120, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "cannot create app task");
+        return;
     }
-    s_ok[2] = (bsp_audio_init() == ESP_OK);
-    s_ok[3] = (bsp_battery_init() == ESP_OK);
-    s_ok[4] = true;                                    // 页面内按需初始化并显示错误
-    s_ok[5] = true;
-    s_ok[6] = true;
-
-    if (bsp_lvgl_lock(1000)) {
-        enter_menu();
-        bsp_lvgl_unlock();
-        s_input_ready = true;
-    }
-
-    ESP_LOGI(TAG, "就绪:Display=%d Button=%d Audio=%d Battery=%d",
-             s_ok[0], s_ok[1], s_ok[2], s_ok[3]);
+    const esp_err_t err = bsp_button_init(on_key, NULL);
+    if (err != ESP_OK) ESP_LOGE(TAG, "button init failed: %s", esp_err_to_name(err));
+    ESP_LOGI(TAG, "sedia");
 }
