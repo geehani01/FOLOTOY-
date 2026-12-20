@@ -27,15 +27,19 @@ solat_ok_t solat_ok_poll(solat_ok_state_t *s, int64_t now_ms);
 void solat_ok_cancel(solat_ok_state_t *s);
 
 // ---- backlight dimming ------------------------------------------------------------
-#define SOLAT_IDLE_DIM_MS 30000
+#define SOLAT_IDLE_DIM_MS 30000     // default; see solat_idle_set_timeout()
 
 typedef struct {
     int64_t last_activity_ms;
+    int64_t timeout_ms;    // 0 = screen never turns off by itself
     bool dimmed;
     bool swallow;          // ignore the rest of the press that woke the screen
 } solat_idle_t;
 
 void solat_idle_init(solat_idle_t *s, int64_t now_ms);
+void solat_idle_set_timeout(solat_idle_t *s, int64_t timeout_ms);
+// How long the screen has been off (0 while on).
+int64_t solat_idle_off_ms(const solat_idle_t *s, int64_t now_ms);
 // Feed every button event. Returns true when the event must be ignored
 // (it only woke the screen). is_release marks the final event of a press.
 bool solat_idle_on_button(solat_idle_t *s, bool is_release, int64_t now_ms);
@@ -43,6 +47,30 @@ bool solat_idle_on_button(solat_idle_t *s, bool is_release, int64_t now_ms);
 bool solat_idle_poll(solat_idle_t *s, int64_t now_ms);
 // Wake without a button (e.g. prayer time). Returns true if it was dimmed.
 bool solat_idle_wake(solat_idle_t *s, int64_t now_ms);
+
+// ---- settings choices --------------------------------------------------------------
+// Volume and brightness: 10..100 % in steps of 10.
+#define SOLAT_LEVEL_MIN  10
+#define SOLAT_LEVEL_MAX  100
+#define SOLAT_LEVEL_STEP 10
+int solat_level_step(int level, int dir);        // dir +1/-1, clamped
+int solat_level_clamp(int level);                // rounds to the nearest step
+
+// Screen auto-off choices: 15 s, 30 s, 1 min, 5 min, never.
+#define SOLAT_AUTO_OFF_COUNT   5
+#define SOLAT_AUTO_OFF_DEFAULT 1                 // 30 s
+int64_t solat_auto_off_ms(int choice);           // 0 = never
+const char *solat_auto_off_name(int choice);     // "30 SAAT", "TIDAK"...
+int solat_auto_off_step(int choice, int dir);    // wraps
+
+// ---- Wi-Fi icon -------------------------------------------------------------------
+// Signal bars for the status icon: 0 = not connected (rssi 0), else 1..4.
+int solat_wifi_bars(int rssi_dbm);
+
+// ---- deep sleep ----------------------------------------------------------------------
+// Seconds to sleep so the device wakes lead_s before next_time; -1 when that
+// moment is too close (stay awake instead) and 0 when there is no next time.
+int64_t solat_sleep_seconds(int64_t next_time, int64_t now, int64_t lead_s);
 
 // ---- 8-bit two-tone beep ---------------------------------------------------------------
 // Square waves: tone A, short gap, higher tone B; the pair plays twice.

@@ -57,8 +57,6 @@ static const char *TAG = "ps_xz";
 #define DEC_MAX_SAMPLES   960        // one 60 ms frame at 16 kHz (the server sends 60 ms)
 #define MAX_RECORD_MS     20000
 #define MIN_RECORD_MS     400
-#define SPEECH_VOLUME     80
-#define BEEP_VOLUME       70
 #define RX_DEPTH          48
 #define RX_MAX            4096       // largest WebSocket message kept
 #define HTTP_RESP_MAX     4096
@@ -80,6 +78,8 @@ static SemaphoreHandle_t s_lock;
 static TaskHandle_t s_task;
 static ps_xz_status_t s_status;
 static char s_context[480];
+static ps_xz_setting_cb_t s_setting_cb;   // volume / brightness asked for by voice
+static volatile int s_lv_volume = -1, s_lv_bright = -1, s_lv_battery = -1;
 
 static volatile bool s_enabled;
 static volatile bool s_held;          // OK is down
@@ -482,7 +482,7 @@ static void speech_stop(void) {
     if (!s_playing) return;
     memset(s_pcm, 0, BLOCK_SAMPLES * sizeof(int16_t));
     (void)bsp_audio_write(s_pcm, BLOCK_SAMPLES * sizeof(int16_t));   // settle the output
-    bsp_audio_set_volume(BEEP_VOLUME);
+    bsp_audio_set_volume((uint8_t)ps_audio_volume());
     ps_audio_unlock();
     s_playing = false;
     set_level(0);
@@ -563,7 +563,7 @@ static void handle_speech(const uint8_t *data, size_t len) {
     if (!s_playing) {
         ps_audio_stop();                     // a prayer beep gives way to the answer
         if (!ps_audio_lock(2000)) return;
-        bsp_audio_set_volume(SPEECH_VOLUME);
+        bsp_audio_set_volume((uint8_t)ps_audio_volume());
         s_playing = true;
         set_state(PS_XZ_SPEAKING, PS_XZ_ERR_NONE);
     }
@@ -676,7 +676,10 @@ static bool ws_open(void) {
 
 // ---- MCP: one tool that reads the prayer times on the device ----------------------
 
-#define MCP_TOOL "self.pasport.waktu_solat"
+#define MCP_TOOL        "self.pasport.waktu_solat"
+#define MCP_TOOL_STATUS "self.get_device_status"
+#define MCP_TOOL_VOLUME "self.audio_speaker.set_volume"
+#define MCP_TOOL_BRIGHT "self.screen.set_brightness"
 
 static void mcp_reply(const cJSON *id, cJSON *result, int err_code, const char *err_msg) {
     cJSON *msg = cJSON_CreateObject();
@@ -700,6 +703,48 @@ static void mcp_reply(const cJSON *id, cJSON *result, int err_code, const char *
     cJSON_Delete(msg);
 }
 
+// Adds one tool. prop: name of a single integer argument 0..100, or NULL.
+static void mcp_add_tool(cJSON *tools, const char *name, const char *desc, const char *prop,
+                         const char *prop_desc) {
+    cJSON *t = cJSON_CreateObject();
+    cJSON_AddStringToObject(t, "name", name);
+    cJSON_AddStringToObject(t, "description", desc);
+    cJSON *schema = cJSON_AddObjectToObject(t, "inputSchema");
+    cJSON_AddStringToObject(schema, "type", "object");
+    cJSON *props = cJSON_AddObjectToObject(schema, "properties");
+    if (prop) {
+        cJSON *p = cJSON_AddObjectToObject(props, prop);
+        cJSON_AddStringToObject(p, "type", "integer");
+        cJSON_AddNumberToObject(p, "minimum", 0);
+        cJSON_AddNumberToObject(p, "maximum", 100);
+        cJSON_AddStringToObject(p, "description", prop_desc);
+        cJSON *req = cJSON_AddArrayToObject(schema, "required");
+        cJSON_AddItemToArray(req, cJSON_CreateString(prop));
+    }
+    cJSON_AddItemToArray(tools, t);
+}
+
+static void mcp_reply_text(const cJSON *id, const char *text) {
+    cJSON *r = cJSON_CreateObject();
+    cJSON *content = cJSON_AddArrayToObject(r, "content");
+    cJSON *item = cJSON_CreateObject();
+    cJSON_AddStringToObject(item, "type", "text");
+    cJSON_AddStringToObject(item, "text", text);
+    cJSON_AddItemToArray(content, item);
+    cJSON_AddBoolToObject(r, "isError", false);
+    mcp_reply(id, r, 0, NULL);
+}
+
+// Reads an integer argument 0..100; false when missing.
+static bool mcp_int_arg(const cJSON *params, const char *key, int *out) {
+    const cJSON *args = cJSON_GetObjectItemCaseSensitive(params, "arguments");
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(args, key);
+    if (!cJSON_IsNumber(v)) return false;
+    int x = (int)v->valuedouble;
+    *out = x < 0 ? 0 : x > 100 ? 100 : x;
+    return true;
+}
+
 static void handle_mcp(const cJSON *payload) {
     const char *method = json_str(payload, "method");
     const cJSON *id = cJSON_GetObjectItemCaseSensitive(payload, "id");
@@ -713,41 +758,59 @@ static void handle_mcp(const cJSON *payload) {
         cJSON_AddObjectToObject(caps, "tools");
         cJSON *info = cJSON_AddObjectToObject(r, "serverInfo");
         cJSON_AddStringToObject(info, "name", "pasport-solat");
-        cJSON_AddStringToObject(info, "version", "1.0.0");
+        cJSON_AddStringToObject(info, "version", "1.1.0");
         mcp_reply(id, r, 0, NULL);
     } else if (!strcmp(method, "tools/list")) {
         cJSON *r = cJSON_CreateObject();
         cJSON *tools = cJSON_AddArrayToObject(r, "tools");
-        cJSON *t = cJSON_CreateObject();
-        cJSON_AddStringToObject(t, "name", MCP_TOOL);
-        cJSON_AddStringToObject(t, "description",
+        mcp_add_tool(tools, MCP_TOOL,
             "Waktu solat rasmi JAKIM hari ini yang tersimpan pada peranti pengguna: zon, "
             "tarikh Masihi dan Hijrah, jam sekarang, Subuh hingga Isyak dan waktu seterusnya. "
-            "Today's official Malaysian prayer times stored on the user's device.");
-        cJSON *schema = cJSON_AddObjectToObject(t, "inputSchema");
-        cJSON_AddStringToObject(schema, "type", "object");
-        cJSON_AddObjectToObject(schema, "properties");
-        cJSON_AddItemToArray(tools, t);
+            "Today's official Malaysian prayer times stored on the user's device.",
+            NULL, NULL);
+        mcp_add_tool(tools, MCP_TOOL_STATUS,
+            "Status peranti sekarang: volum pembesar suara (%), kecerahan skrin (%) dan "
+            "baki bateri (%). Guna sebelum menaikkan atau menurunkan volum/kecerahan. "
+            "Current speaker volume, screen brightness and battery level.",
+            NULL, NULL);
+        mcp_add_tool(tools, MCP_TOOL_VOLUME,
+            "Tetapkan volum pembesar suara peranti (10-100). Set the device speaker volume.",
+            "volume", "Volum 10 hingga 100 (%)");
+        mcp_add_tool(tools, MCP_TOOL_BRIGHT,
+            "Tetapkan kecerahan skrin peranti (10-100). Set the device screen brightness.",
+            "brightness", "Kecerahan 10 hingga 100 (%)");
         mcp_reply(id, r, 0, NULL);
     } else if (!strcmp(method, "tools/call")) {
         const char *name = json_str(params, "name");
-        if (!name || strcmp(name, MCP_TOOL) != 0) {
+        char text[sizeof(s_context)];
+        int v;
+        if (name && !strcmp(name, MCP_TOOL)) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            strlcpy(text, s_context[0] ? s_context : "Tiada data waktu solat pada peranti.",
+                    sizeof(text));
+            xSemaphoreGive(s_lock);
+            mcp_reply_text(id, text);
+        } else if (name && !strcmp(name, MCP_TOOL_STATUS)) {
+            snprintf(text, sizeof(text), "{\"volume\":%d,\"brightness\":%d,\"battery\":%d}",
+                     s_lv_volume, s_lv_bright, s_lv_battery);
+            mcp_reply_text(id, text);
+        } else if (name && (!strcmp(name, MCP_TOOL_VOLUME) || !strcmp(name, MCP_TOOL_BRIGHT))) {
+            const bool vol = !strcmp(name, MCP_TOOL_VOLUME);
+            if (!mcp_int_arg(params, vol ? "volume" : "brightness", &v)) {
+                mcp_reply(id, NULL, -32602, "missing value");
+                return;
+            }
+            if (v < 10) v = 10;
+            if (vol) s_lv_volume = v;
+            else s_lv_bright = v;
+            if (s_setting_cb) s_setting_cb(vol ? PS_XZ_SET_VOLUME : PS_XZ_SET_BRIGHTNESS, v);
+            if (vol && s_playing) bsp_audio_set_volume((uint8_t)v);   // we hold the codec
+            ESP_LOGI(TAG, "voice set %s -> %d", vol ? "volume" : "brightness", v);
+            snprintf(text, sizeof(text), "%s kini %d%%.", vol ? "Volum" : "Kecerahan skrin", v);
+            mcp_reply_text(id, text);
+        } else {
             mcp_reply(id, NULL, -32602, "unknown tool");
-            return;
         }
-        char ctx[sizeof(s_context)];
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        strlcpy(ctx, s_context[0] ? s_context : "Tiada data waktu solat pada peranti.",
-                sizeof(ctx));
-        xSemaphoreGive(s_lock);
-        cJSON *r = cJSON_CreateObject();
-        cJSON *content = cJSON_AddArrayToObject(r, "content");
-        cJSON *item = cJSON_CreateObject();
-        cJSON_AddStringToObject(item, "type", "text");
-        cJSON_AddStringToObject(item, "text", ctx);
-        cJSON_AddItemToArray(content, item);
-        cJSON_AddBoolToObject(r, "isError", false);
-        mcp_reply(id, r, 0, NULL);
     } else if (!strcmp(method, "ping")) {
         mcp_reply(id, cJSON_CreateObject(), 0, NULL);
     } else {
@@ -1017,6 +1080,14 @@ void ps_xz_set_context(const char *text) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     strlcpy(s_context, text ? text : "", sizeof(s_context));
     xSemaphoreGive(s_lock);
+}
+
+void ps_xz_set_setting_handler(ps_xz_setting_cb_t cb) { s_setting_cb = cb; }
+
+void ps_xz_set_levels(int volume, int brightness, int battery) {
+    s_lv_volume = volume;
+    s_lv_bright = brightness;
+    s_lv_battery = battery;
 }
 
 void ps_xz_talk_begin(void) {

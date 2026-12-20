@@ -22,7 +22,7 @@ python3 "${ps}/avatar_gen.py" "${root}/assets/avatar.png" "${obj}/avatar_img.c" 
 python3 "${ps}/nex_gen.py" "${root}/assets/nex_ai.png" "${obj}/nex_frames.c" >/dev/null
 cc "${cflags[@]}" -I"${ps}" -Wall -Wno-unused-parameter \
     "${here}/preview.c" "${ps}/ui_pasport.c" "${ps}/ui_solat.c" "${ps}/ui_tetapan.c" "${ps}/ui_ai.c" \
-    "${ps}/theme_pixel.c" "${ps}/solat_logic.c" "${ps}/sample_data.c" \
+    "${ps}/theme_pixel.c" "${ps}/icons_wifi.c" "${ps}/solat_logic.c" "${ps}/sample_data.c" \
     "${ps}/fonts/pixel_font_8.c" "${ps}/fonts/pixel_font_16.c" "${obj}/avatar_img.c" "${obj}/nex_frames.c" \
     "${obj}"/lvgl/*.o -lz -lm -o "${obj}/preview"
 "${obj}/preview" "${out}"

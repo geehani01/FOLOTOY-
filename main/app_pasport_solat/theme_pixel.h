@@ -33,4 +33,5 @@ lv_obj_t *px_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color, cons
 lv_obj_t *px_battery_create(lv_obj_t *parent, int32_t x, int32_t y);
 void px_battery_set(lv_obj_t *icon, int soc);          // soc < 0: unknown
 lv_obj_t *px_wifi_create(lv_obj_t *parent, int32_t x, int32_t y);
-void px_wifi_set(lv_obj_t *icon, bool connected);
+// bars: 0 = Wi-Fi off, 1..4 = signal strength (see ps_wifi_bars()).
+void px_wifi_set(lv_obj_t *icon, int bars);

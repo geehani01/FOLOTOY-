@@ -167,6 +167,12 @@ void ps_wifi_release(void) {
     xSemaphoreGive(s_lock);
 }
 
+int ps_wifi_rssi(void) {
+    wifi_ap_record_t ap;
+    if (!ps_wifi_connected() || esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return 0;
+    return ap.rssi;
+}
+
 bool ps_wifi_connected(void) {
     return s_events && s_running && (xEventGroupGetBits(s_events) & BIT_CONNECTED);
 }

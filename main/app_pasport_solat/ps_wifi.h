@@ -13,3 +13,5 @@ bool ps_wifi_configured(void);                 // SSID set in menuconfig
 bool ps_wifi_acquire(uint32_t timeout_ms);
 void ps_wifi_release(void);
 bool ps_wifi_connected(void);
+// Signal of the current access point in dBm; 0 when not connected.
+int ps_wifi_rssi(void);

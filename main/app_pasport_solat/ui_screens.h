@@ -12,7 +12,8 @@ lv_obj_t *ui_pasport_create(void);
 void ui_pasport_set_next(const char *name, const char *time);
 // Only the countdown label changes every second.
 void ui_pasport_set_countdown(const char *countdown, bool warning);
-void ui_pasport_set_status(int battery_soc, bool wifi_on);
+// wifi_bars: 0 = off, 1..4 = signal strength.
+void ui_pasport_set_status(int battery_soc, int wifi_bars);
 void ui_pasport_set_zone(const char *zone);
 // Up to two short lines in Malay (Latin only). warning uses the warning colour.
 void ui_pasport_set_message(const char *text, bool warning);
@@ -44,10 +45,25 @@ typedef enum {
 } nex_face_t;
 void ui_ai_set_face(nex_face_t face);                     // no-op if unchanged
 
-// ---- Skrin 4: TETAPAN ------------------------------------------------------
+// ---- Skrin 4: TETAPAN (menu) -----------------------------------------------
+typedef enum {
+    TET_VOLUM = 0, TET_CERAH, TET_SKRIN, TET_BUNYI, TET_ZON, TET_SEGERAK, TET_TIDUR,
+    TET_COUNT
+} tet_item_t;
+
+typedef struct {
+    int cursor;               // selected row; -1 = menu closed
+    bool editing;             // UP/DOWN change the selected value
+    bool zone_mode;           // choosing a zone (cursor is TET_ZON)
+    int volume;               // percent
+    int brightness;           // percent
+    const char *auto_off;     // "30 SAAT", "TIDAK"...
+    bool sound;
+    const char *zone, *zone_state, *zone_area;
+    const char *sync_short;   // "BERJAYA", "GAGAL", "SEDANG..."
+    const char *sync_when, *sync_status;
+    bool sync_warn;
+} ui_tetapan_view_t;
+
 lv_obj_t *ui_tetapan_create(void);
-// selecting: zone-choice mode (orange frame, arrows, different hints).
-void ui_tetapan_set_zone(const char *code, const char *state, const char *area, bool selecting);
-// Last sync time and result, e.g. "17 DIS 2026 3:10 PTG", "BERJAYA".
-void ui_tetapan_set_sync(const char *when, const char *status, bool warning);
-void ui_tetapan_set_sound(bool on);
+void ui_tetapan_show(const ui_tetapan_view_t *view);

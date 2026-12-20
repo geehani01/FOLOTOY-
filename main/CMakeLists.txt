@@ -15,6 +15,7 @@ idf_component_register(
          "${PS_DIR}/ps_sync.c"
          "${PS_DIR}/ps_wifi.c"
          "${PS_DIR}/theme_pixel.c"
+         "${PS_DIR}/icons_wifi.c"
          "${PS_DIR}/ui_pasport.c"
          "${PS_DIR}/ui_solat.c"
          "${PS_DIR}/ui_tetapan.c"

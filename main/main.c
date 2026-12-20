@@ -9,8 +9,12 @@
 //   OK double         silence: stop the beep now, or skip the next one
 //   OK long           go to TETAPAN and choose a zone
 //     zone mode: UP/DOWN change zone, OK confirm, OK long cancel
+//   On TETAPAN: OK opens the menu (volume, brightness, screen auto-off, sound,
+//     zone, sync, sleep). UP/DOWN choose, OK changes, OK long closes the menu.
 //   DOWN long (TETAPAN)  sound on/off
-//   Screen turns off after 30 s idle; any button while off only wakes it.
+//   Screen turns off after the chosen idle time; any button while off only wakes it.
+//   After SLEEP_AFTER_OFF_MS with the screen off the device deep-sleeps; a button or
+//   the next prayer time (SLEEP_WAKE_LEAD_S early, so the beep is on time) wakes it.
 //
 // Data flow
 //   boot: NVS -> restore clock if the RTC lost it -> load this month's data
@@ -21,10 +25,13 @@
 //   button callback (esp_timer task) -> enqueue only
 //   sync worker + audio worker: blocking work, report through the queue / notifications
 //   app task: one-second tick, input, sync results; LVGL only under bsp_lvgl_lock()
+#include "bsp_audio.h"
 #include "bsp_battery.h"
 #include "bsp_button.h"
 #include "bsp_display.h"
 #include "bsp_i2c.h"
+#include "bsp_pins.h"
+#include "key_guard.h"
 #include "ps_audio.h"
 #include "ps_storage.h"
 #include "ps_sync.h"
@@ -37,7 +44,10 @@
 #include "zones.h"
 
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -56,12 +66,18 @@ static const char *TAG = "pasport_solat";
 #define CLOCK_SAVE_PERIOD_S (15 * 60)
 #define MESSAGE_HOLD_S      6
 #define SYNC_STACK          6144
-#define BACKLIGHT_ON        100
-#define BACKLIGHT_DIM       0        // screen fully off after SOLAT_IDLE_DIM_MS (30 s)
+#define BACKLIGHT_DIM       0        // screen fully off after the auto-off time
+#define VOLUME_DEFAULT      70
+#define BRIGHT_DEFAULT      100
+#define SLEEP_AFTER_OFF_MS  (10 * 60 * 1000)   // screen off this long -> deep sleep
+#define SLEEP_QUICK_MS      (60 * 1000)        // same, after a prayer-time wake-up
+#define SLEEP_WAKE_LEAD_S   60                 // wake this early for a prayer time
+#define KEY_GUARD_TIMEOUT_US (3 * 1000 * 1000)
+#define SLEEP_MAGIC         0x534C5050u        // "SLPP": we went to sleep on purpose
 #define RTC_TRUST_MAGIC     0x50534E54u      // "PSNT": SNTP succeeded this power cycle
 
 typedef enum { SCREEN_PASPORT = 0, SCREEN_SOLAT, SCREEN_AI, SCREEN_TETAPAN, SCREEN_COUNT } screen_t;
-typedef enum { EV_INPUT = 0, EV_SYNC_STEP, EV_SYNC_DONE } event_kind_t;
+typedef enum { EV_INPUT = 0, EV_SYNC_STEP, EV_SYNC_DONE, EV_SETTING } event_kind_t;
 
 typedef struct {
     event_kind_t kind;
@@ -94,6 +110,20 @@ static bool s_last_result_warn;
 static bool s_sound_on = true;
 static bool s_audio_ok;
 static bool s_skip_next_beep;
+static int s_volume = VOLUME_DEFAULT;        // percent, saved in NVS
+static int s_brightness = BRIGHT_DEFAULT;    // percent, saved in NVS
+static int s_auto_off = SOLAT_AUTO_OFF_DEFAULT;
+static int s_battery = -1;
+
+// TETAPAN menu.
+static int s_menu = -1;                      // selected row, -1 = closed
+static bool s_editing;
+static bool s_sleep_request;
+
+// Deep sleep.
+static RTC_NOINIT_ATTR uint32_t s_sleep_mark;
+static bool s_quick_sleep;                   // woke for a prayer time: sleep again soon
+static key_guard_t s_key_guard;              // swallows the key that woke the device
 
 static solat_ok_state_t s_ok;
 static solat_idle_t s_idle;
@@ -305,12 +335,6 @@ static void show_day(int day_index) {
 
 static void show_tetapan(void) {
     const int z = s_zone_mode ? s_zone_pick : solat_zone_find(s_zone);
-    if (z >= 0) {
-        ui_tetapan_set_zone(SOLAT_ZONES[z].code, SOLAT_ZONES[z].state, SOLAT_ZONES[z].area,
-                            s_zone_mode);
-    } else {
-        ui_tetapan_set_zone(s_zone, "", "", s_zone_mode);
-    }
     char when[32] = "BELUM PERNAH";
     const int64_t last = ps_storage_get_last_sync();
     if (solat_clock_plausible(last)) {
@@ -321,9 +345,25 @@ static void show_tetapan(void) {
         snprintf(when, sizeof(when), "%d %s %d %s %s", c.day, solat_month_name_short(c.month),
                  c.year, t, c.hour < 12 ? "PG" : "PTG");
     }
-    ui_tetapan_set_sync(when, s_sync_running ? "SEDANG SEGERAK..." : s_last_result,
-                        !s_sync_running && s_last_result_warn);
-    ui_tetapan_set_sound(s_sound_on);
+    const bool warn = !s_sync_running && s_last_result_warn;
+    const ui_tetapan_view_t v = {
+        .cursor = s_zone_mode ? TET_ZON : s_menu,
+        .editing = s_editing,
+        .zone_mode = s_zone_mode,
+        .volume = s_volume,
+        .brightness = s_brightness,
+        .auto_off = solat_auto_off_name(s_auto_off),
+        .sound = s_sound_on,
+        .zone = z >= 0 ? SOLAT_ZONES[z].code : s_zone,
+        .zone_state = z >= 0 ? SOLAT_ZONES[z].state : "",
+        .zone_area = z >= 0 ? SOLAT_ZONES[z].area : "",
+        .sync_short = s_sync_running ? "SEDANG..." : warn ? "GAGAL"
+                      : solat_clock_plausible(last) ? "BERJAYA" : "-",
+        .sync_when = when,
+        .sync_status = s_sync_running ? "SEDANG SEGERAK..." : s_last_result,
+        .sync_warn = warn,
+    };
+    ui_tetapan_show(&v);
 }
 
 // Idle message when nothing more important is showing.
@@ -595,6 +635,9 @@ static void go_screen(screen_t screen) {
     }
     s_screen = screen;
     lv_screen_load(s_screens[s_screen]);
+    ESP_LOGI(TAG, "screen %d: free heap %u, largest %u", (int)screen,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 }
 
 static void action_sync(void) {
@@ -624,6 +667,100 @@ static void action_toggle_sound(void) {
     (void)ps_storage_set_sound(s_sound_on);
     if (!s_sound_on) ps_audio_stop();
     s_tetapan_dirty = true;
+}
+
+// ---- settings ------------------------------------------------------------------
+
+static void report_levels(void) { ps_xz_set_levels(s_volume, s_brightness, s_battery); }
+
+static void set_volume(int v, bool preview) {
+    s_volume = solat_level_clamp(v);
+    ps_audio_set_volume(s_volume);
+    (void)ps_storage_set_u8("vol", (uint8_t)s_volume);
+    if (preview && s_audio_ok) ps_audio_beep();   // hear the new level
+    report_levels();
+    s_tetapan_dirty = true;
+}
+
+static void set_brightness(int v) {
+    s_brightness = solat_level_clamp(v);
+    if (!s_idle.dimmed) bsp_display_backlight((uint8_t)s_brightness);
+    (void)ps_storage_set_u8("bright", (uint8_t)s_brightness);
+    report_levels();
+    s_tetapan_dirty = true;
+}
+
+static void set_auto_off(int choice) {
+    s_auto_off = choice;
+    solat_idle_set_timeout(&s_idle, solat_auto_off_ms(choice));
+    (void)ps_storage_set_u8("autooff", (uint8_t)choice);
+    s_tetapan_dirty = true;
+}
+
+// Voice worker task: only store the volume (the next speech uses it) and enqueue.
+static void on_voice_setting(ps_xz_setting_t what, int value) {
+    if (what == PS_XZ_SET_VOLUME) ps_audio_set_volume(solat_level_clamp(value));
+    const app_event_t ev = { .kind = EV_SETTING, .btn = (bsp_btn_t)what, .value = value };
+    (void)xQueueSend(s_queue, &ev, pdMS_TO_TICKS(100));
+}
+
+static void on_setting_event(const app_event_t *ev) {
+    if ((ps_xz_setting_t)ev->btn == PS_XZ_SET_VOLUME) set_volume(ev->value, false);
+    else set_brightness(ev->value);
+}
+
+static void zone_mode_enter(void);
+
+static void menu_close(void) {
+    s_menu = -1;
+    s_editing = false;
+    s_tetapan_dirty = true;
+}
+
+static void menu_activate(void) {
+    switch (s_menu) {
+    case TET_VOLUM:
+    case TET_CERAH:
+    case TET_SKRIN:
+        s_editing = true;
+        break;
+    case TET_BUNYI:
+        action_toggle_sound();
+        break;
+    case TET_ZON:
+        zone_mode_enter();
+        break;
+    case TET_SEGERAK:
+        action_sync();
+        break;
+    case TET_TIDUR:
+        s_sleep_request = true;
+        break;
+    default:
+        break;
+    }
+    s_tetapan_dirty = true;
+}
+
+static void menu_input(bsp_btn_t btn, bsp_btn_ev_t ev) {
+    if (ev != BSP_BTN_CLICK && ev != BSP_BTN_LONG) return;
+    ESP_LOGI(TAG, "menu: key %d ev %d row %d edit %d", (int)btn, (int)ev, s_menu, s_editing);
+    const int dir = btn == BSP_BTN_UP ? 1 : btn == BSP_BTN_DOWN ? -1 : 0;
+    if (s_editing) {
+        if (btn == BSP_BTN_OK) s_editing = false;
+        else if (ev == BSP_BTN_CLICK && s_menu == TET_VOLUM) set_volume(solat_level_step(s_volume, dir), true);
+        else if (ev == BSP_BTN_CLICK && s_menu == TET_CERAH) set_brightness(solat_level_step(s_brightness, dir));
+        else if (ev == BSP_BTN_CLICK && s_menu == TET_SKRIN) set_auto_off(solat_auto_off_step(s_auto_off, dir));
+        s_tetapan_dirty = true;
+        return;
+    }
+    if (btn == BSP_BTN_OK) {
+        if (ev == BSP_BTN_LONG) menu_close();
+        else menu_activate();
+    } else if (ev == BSP_BTN_CLICK) {
+        s_menu = (s_menu - dir + TET_COUNT) % TET_COUNT;     // UP moves the cursor up
+        s_tetapan_dirty = true;
+    }
 }
 
 static void zone_mode_enter(void) {
@@ -683,6 +820,20 @@ static void handle_input(const app_event_t *in) {
         }
     }
 
+    if (s_screen == SCREEN_TETAPAN) {
+        if (s_menu >= 0) {
+            menu_input(in->btn, ev);
+            return;
+        }
+        if (in->btn == BSP_BTN_OK && ev == BSP_BTN_CLICK) {    // open the menu
+            solat_ok_cancel(&s_ok);
+            s_menu = 0;
+            s_tetapan_dirty = true;
+            return;
+        }
+        if (in->btn == BSP_BTN_OK && ev == BSP_BTN_DOUBLE) return;
+    }
+
     switch (in->btn) {
     case BSP_BTN_UP:
         if (ev == BSP_BTN_CLICK) go_screen((screen_t)((s_screen + SCREEN_COUNT - 1) % SCREEN_COUNT));
@@ -714,13 +865,74 @@ static void check_prayer_entry(int64_t prev_now, int64_t now) {
     char msg[40];
     snprintf(msg, sizeof(msg), "MASUK WAKTU %s", solat_name((solat_id_t)id));
     set_message(msg, false, 60);
-    if (solat_idle_wake(&s_idle, uptime_ms())) bsp_display_backlight(BACKLIGHT_ON);
+    if (solat_idle_wake(&s_idle, uptime_ms())) bsp_display_backlight((uint8_t)s_brightness);
     if (!s_sound_on || !s_audio_ok) return;
     if (s_skip_next_beep) {
         s_skip_next_beep = false;
         return;
     }
     ps_audio_beep();
+}
+
+// ---- deep sleep ------------------------------------------------------------------
+
+// Seconds until we should wake for the next prayer beep; 0 = no timer, -1 = too close.
+static int64_t prayer_wake_seconds(int64_t now) {
+    if (!s_have_month || !s_sound_on || !s_audio_ok || !solat_clock_plausible(now)) return 0;
+    solat_next_t n = solat_find_next(&s_month, now);
+    if (n.found && !solat_is_waktu(n.id)) n = solat_find_next(&s_month, (int64_t)n.time + 1);
+    return n.found ? solat_sleep_seconds((int64_t)n.time, now, SLEEP_WAKE_LEAD_S) : 0;
+}
+
+static bool sleep_allowed(void) {
+    ps_xz_status_t st;
+    ps_xz_get_status(&st);
+    return !s_sync_running && st.state == PS_XZ_OFF && s_screen != SCREEN_AI &&
+           !ps_audio_playing() && !ps_wifi_connected() && !s_zone_mode;
+}
+
+// Turns everything off and deep-sleeps. Returns only if sleep is not possible now.
+static void enter_deep_sleep(bool manual) {
+    const int64_t now = now_unix();
+    const int64_t secs = prayer_wake_seconds(now);
+    if (secs < 0 || !sleep_allowed()) {
+        if (manual) set_message(secs < 0 ? "WAKTU SOLAT HAMPIR.\nTIDUR SELEPAS AZAN."
+                                         : "PERANTI SIBUK.\nCUBA LAGI SEBENTAR.", true,
+                                MESSAGE_HOLD_S);
+        return;
+    }
+    const int mv = bsp_button_read_mv();
+    if (mv >= 0 && mv < BSP_BTN_MV_RELEASED_MIN) return;      // a key is held: not now
+    if (!ps_audio_lock(2000)) return;                         // nobody may use the codec now
+    if (!bsp_lvgl_lock(1000)) {
+        ps_audio_unlock();
+        return;
+    }
+    // From here on the path is terminal: deep sleep or restart. Locks stay held.
+    ESP_LOGI(TAG, "deep sleep (%s); wake on key%s%lld s", manual ? "manual" : "idle",
+             secs > 0 ? " or in " : "", (long long)(secs > 0 ? secs : 0));
+    bsp_display_backlight(0);
+    if (solat_clock_plausible(now)) (void)ps_storage_set_clock(now);
+    int level = 0;
+    esp_err_t err = bsp_button_prepare_deep_sleep(&level);
+    if (err == ESP_OK && level == 0) err = ESP_ERR_INVALID_STATE;   // would wake at once
+    if (err == ESP_OK) {
+        err = esp_deep_sleep_enable_gpio_wakeup(1ULL << BSP_BTN_GPIO, ESP_GPIO_WAKEUP_GPIO_LOW);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "key wake not armed (%s); restarting instead", esp_err_to_name(err));
+        esp_restart();
+    }
+    if (secs > 0) esp_sleep_enable_timer_wakeup((uint64_t)secs * 1000000ULL);
+    s_sleep_mark = SLEEP_MAGIC;
+    // Peripheral shutdown order from docs/reference/.../deep-sleep-peripheral-power-off.md.
+    if (bsp_battery_sleep() != ESP_OK) ESP_LOGW(TAG, "gauge sleep failed");
+    if (bsp_audio_sleep() != ESP_OK) ESP_LOGW(TAG, "codec sleep failed");
+    (void)bsp_audio_prepare_deep_sleep();
+    (void)bsp_i2c_prepare_deep_sleep();
+    (void)bsp_display_prepare_deep_sleep();
+    esp_deep_sleep_start();
+    esp_restart();                                            // not reached
 }
 
 // ---- app task ------------------------------------------------------------------
@@ -731,7 +943,8 @@ static void app_task(void *arg) {
     int64_t prev_now = -1;
     int64_t next_clock_save = uptime_s() + CLOCK_SAVE_PERIOD_S;
     int battery_countdown = 0;
-    bool wifi_shown = false;
+    int wifi_shown = -1;                    // bars on screen; -1 forces a redraw
+    int wifi_bars = 0;
     int last_soc = -1;
     app_event_t ev;
     for (;;) {
@@ -743,7 +956,7 @@ static void app_task(void *arg) {
             bool woke = false;
             if (ev.kind == EV_INPUT &&
                 solat_idle_on_button(&s_idle, ev.event == BSP_BTN_RELEASE, uptime_ms())) {
-                bsp_display_backlight(BACKLIGHT_ON);
+                bsp_display_backlight((uint8_t)s_brightness);
                 woke = true;
             }
             if (ev.kind == EV_INPUT && !woke) {
@@ -756,7 +969,13 @@ static void app_task(void *arg) {
             }
             if (ev.kind == EV_SYNC_STEP) on_sync_step_event((ps_sync_step_t)ev.value);
             else if (ev.kind == EV_SYNC_DONE) on_sync_done();
+            else if (ev.kind == EV_SETTING) on_setting_event(&ev);
+            if (ev.kind == EV_INPUT) s_quick_sleep = false;   // someone is using it
             redraw = true;
+        }
+        if (s_sleep_request) {                      // TIDUR SEKARANG (LVGL lock not held)
+            s_sleep_request = false;
+            enter_deep_sleep(true);
         }
         const int64_t ms = uptime_ms();
         if (solat_ok_poll(&s_ok, ms) == SOLAT_OK_SINGLE) {
@@ -764,8 +983,15 @@ static void app_task(void *arg) {
             redraw = true;
         }
         if (ps_xz_busy()) {
-            if (solat_idle_wake(&s_idle, ms)) bsp_display_backlight(BACKLIGHT_ON);
+            if (solat_idle_wake(&s_idle, ms)) bsp_display_backlight((uint8_t)s_brightness);
         } else if (solat_idle_poll(&s_idle, ms)) {
+            bsp_display_backlight(BACKLIGHT_DIM);
+            if (s_editing) s_editing = false;
+        } else if (solat_idle_off_ms(&s_idle, ms) >=
+                   (s_quick_sleep ? SLEEP_QUICK_MS : SLEEP_AFTER_OFF_MS)) {
+            enter_deep_sleep(false);
+            solat_idle_wake(&s_idle, ms);           // could not sleep: wait a full round
+            s_idle.dimmed = true;
             bsp_display_backlight(BACKLIGHT_DIM);
         }
         if (s_screen == SCREEN_AI && bsp_lvgl_lock(100)) {
@@ -792,22 +1018,24 @@ static void app_task(void *arg) {
                     s_tetapan_dirty = true;
                 }
             }
+            wifi_bars = solat_wifi_bars(ps_wifi_rssi());
             if (uptime_s() >= next_clock_save) {
                 if (solat_clock_plausible(now)) (void)ps_storage_set_clock(now);
                 next_clock_save = uptime_s() + CLOCK_SAVE_PERIOD_S;
             }
             if (--battery_countdown <= 0) {
                 last_soc = bsp_battery_soc();     // I2C read: outside the LVGL lock
+                s_battery = last_soc;
+                report_levels();
                 battery_countdown = BATTERY_PERIOD_S;
-                wifi_shown = !(s_sync_running || ps_wifi_connected());   // force a redraw
+                wifi_shown = -1;                  // force a redraw
             }
         }
         if (!bsp_lvgl_lock(200)) continue;
         refresh(now);
-        const bool wifi_on = s_sync_running || ps_wifi_connected();
-        if (wifi_shown != wifi_on) {
-            ui_pasport_set_status(last_soc, wifi_on);
-            wifi_shown = wifi_on;
+        if (wifi_shown != wifi_bars) {
+            ui_pasport_set_status(last_soc, wifi_bars);
+            wifi_shown = wifi_bars;
             s_tetapan_dirty = true;
         }
         bsp_lvgl_unlock();
@@ -817,19 +1045,36 @@ static void app_task(void *arg) {
 // Runs on the shared esp_timer task: enqueue only, never block.
 static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user) {
     (void)user;
+    // The key that woke the device from deep sleep must not also act.
+    if (key_guard_consume(&s_key_guard, ev == BSP_BTN_RELEASE, esp_timer_get_time())) return;
     if (!s_queue) return;
     const app_event_t e = { .kind = EV_INPUT, .btn = btn, .event = ev };
     (void)xQueueSend(s_queue, &e, 0);
 }
 
 void app_main(void) {
-    ESP_LOGI(TAG, "Pasport Solat bermula");
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    const bool from_sleep = s_sleep_mark == SLEEP_MAGIC;
+    s_sleep_mark = 0;
+    const bool timer_wake = from_sleep && cause == ESP_SLEEP_WAKEUP_TIMER;
+    if (from_sleep && cause == ESP_SLEEP_WAKEUP_GPIO) {
+        key_guard_arm(&s_key_guard, esp_timer_get_time(), KEY_GUARD_TIMEOUT_US);
+    }
+    ESP_LOGI(TAG, "Pasport Solat bermula (wake cause %d%s)", (int)cause,
+             from_sleep ? ", from deep sleep" : "");
     ps_storage_init();
     ps_wifi_init();
     if (!ps_xz_init()) ESP_LOGE(TAG, "voice agent unavailable");
     ps_storage_get_zone(s_zone, sizeof(s_zone), CONFIG_PS_ZONE_DEFAULT);
     if (solat_zone_find(s_zone) < 0) strlcpy(s_zone, "SBH07", sizeof(s_zone));
     s_sound_on = ps_storage_get_sound();
+    s_volume = solat_level_clamp(ps_storage_get_u8("vol", VOLUME_DEFAULT));
+    s_brightness = solat_level_clamp(ps_storage_get_u8("bright", BRIGHT_DEFAULT));
+    s_auto_off = ps_storage_get_u8("autooff", SOLAT_AUTO_OFF_DEFAULT);
+    if (s_auto_off >= SOLAT_AUTO_OFF_COUNT) s_auto_off = SOLAT_AUTO_OFF_DEFAULT;
+    ps_audio_set_volume(s_volume);
+    ps_xz_set_setting_handler(on_voice_setting);
+    report_levels();
     clock_init();
     ensure_month(now_unix());
     ESP_LOGI(TAG, "zone=%s data=%d clock_trusted=%d sound=%d", s_zone, s_have_month,
@@ -840,10 +1085,15 @@ void app_main(void) {
         ESP_LOGE(TAG, "display/LVGL init failed; cannot continue");
         return;
     }
-    bsp_display_backlight(BACKLIGHT_ON);
+    if (!timer_wake) bsp_display_backlight((uint8_t)s_brightness);
     if (bsp_battery_init() != ESP_OK) ESP_LOGW(TAG, "battery gauge unavailable");
     s_audio_ok = ps_audio_init() == ESP_OK;
     solat_idle_init(&s_idle, uptime_ms());
+    solat_idle_set_timeout(&s_idle, solat_auto_off_ms(s_auto_off));
+    if (timer_wake) {                    // woke for a prayer beep: keep the screen dark
+        s_idle.dimmed = true;
+        s_quick_sleep = true;
+    }
 
     if (!bsp_lvgl_lock(1000)) return;
     s_screens[SCREEN_PASPORT] = ui_pasport_create();
@@ -851,7 +1101,7 @@ void app_main(void) {
     s_screens[SCREEN_AI] = ui_ai_create();
     s_screens[SCREEN_TETAPAN] = ui_tetapan_create();
     ui_pasport_set_zone(s_zone);
-    ui_pasport_set_status(-1, false);
+    ui_pasport_set_status(-1, 0);
     refresh(now_unix());
     lv_screen_load(s_screens[SCREEN_PASPORT]);
     bsp_lvgl_unlock();
@@ -863,5 +1113,9 @@ void app_main(void) {
     }
     const esp_err_t err = bsp_button_init(on_key, NULL);
     if (err != ESP_OK) ESP_LOGE(TAG, "button init failed: %s", esp_err_to_name(err));
+    if (s_key_guard.armed) {             // key already released before the driver started?
+        const int mv = bsp_button_read_mv();
+        key_guard_sync_released(&s_key_guard, mv >= BSP_BTN_MV_RELEASED_MIN);
+    }
     ESP_LOGI(TAG, "sedia");
 }

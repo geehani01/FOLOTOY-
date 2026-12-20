@@ -17,3 +17,8 @@ bool ps_audio_playing(void);
 bool ps_audio_ready(void);
 bool ps_audio_lock(uint32_t timeout_ms);
 void ps_audio_unlock(void);
+
+// User volume 0..100 %. Only stored here: each player (beep, NEX AI speech)
+// applies it to the codec when it starts, while it holds the codec.
+void ps_audio_set_volume(int percent);
+int ps_audio_volume(void);

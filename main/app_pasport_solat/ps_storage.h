@@ -21,6 +21,9 @@ void ps_storage_get_zone(char *buf, size_t len, const char *def);
 esp_err_t ps_storage_set_zone(const char *zone);
 bool ps_storage_get_sound(void);
 esp_err_t ps_storage_set_sound(bool on);
+// Small settings (volume, brightness, auto-off choice). Returns def when absent.
+uint8_t ps_storage_get_u8(const char *key, uint8_t def);
+esp_err_t ps_storage_set_u8(const char *key, uint8_t value);
 
 // Unix seconds of the last successful sync; 0 when never synced.
 int64_t ps_storage_get_last_sync(void);

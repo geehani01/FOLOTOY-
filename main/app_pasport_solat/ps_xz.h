@@ -6,8 +6,9 @@
 //      WebSocket address and token.
 //   2. Hold OK: microphone -> Opus (16 kHz, 60 ms) -> WebSocket.
 //   3. Release OK: the agent's answer comes back as text + Opus speech.
-// The device also offers one MCP tool so the agent can read today's JAKIM
-// prayer times from the device (ps_xz_set_context()).
+// The device also offers MCP tools so the agent can read today's JAKIM prayer
+// times (ps_xz_set_context()), read the device status and change the volume and
+// screen brightness by voice (ps_xz_set_setting_handler()).
 //
 // A single worker task does all blocking work; it exists only while the TANYA
 // GEE screen is in use (plus a short linger) so its stack and the TLS buffers
@@ -62,3 +63,11 @@ void ps_xz_talk_end(void);                  // OK released
 void ps_xz_new_chat(void);                  // end the conversation, start fresh
 void ps_xz_get_status(ps_xz_status_t *out);
 bool ps_xz_busy(void);                      // listening, thinking or speaking
+
+// Volume / brightness changed by voice. Called on the voice worker task: the
+// handler must only store or enqueue, never block or touch LVGL.
+typedef enum { PS_XZ_SET_VOLUME = 0, PS_XZ_SET_BRIGHTNESS } ps_xz_setting_t;
+typedef void (*ps_xz_setting_cb_t)(ps_xz_setting_t what, int value);
+void ps_xz_set_setting_handler(ps_xz_setting_cb_t cb);
+// Current levels reported by the status tool (percent; battery -1 = unknown).
+void ps_xz_set_levels(int volume, int brightness, int battery);

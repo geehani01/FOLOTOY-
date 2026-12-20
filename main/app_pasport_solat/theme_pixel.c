@@ -54,59 +54,48 @@ lv_obj_t *px_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color, cons
     return l;
 }
 
-// ---- battery: 26x14 outline, 3x6 tip, three 5x8 cells -----------------------
-
-#define BAT_CELLS 3
+// ---- battery: 34x14 frame + 2x6 tip, percentage inside ----------------------
+// Frame colour: green > 40 %, orange > 15 %, red at or below 15 %.
 
 lv_obj_t *px_battery_create(lv_obj_t *parent, int32_t x, int32_t y) {
     lv_obj_t *root = bare(parent);
     lv_obj_set_pos(root, x, y);
-    lv_obj_set_size(root, 29, 14);
-    lv_obj_t *outline = px_box(root, 0, 0, 26, 14, PX_TEXT, PX_BG);   // child 0
-    (void)outline;
-    px_rect(root, 26, 4, 3, 6, PX_TEXT);                              // child 1 (tip)
-    for (int i = 0; i < BAT_CELLS; i++) {                             // children 2..4
-        px_rect(root, 3 + i * 7, 3, 5, 8, PX_ACCENT);
-    }
+    lv_obj_set_size(root, 36, 14);
+    lv_obj_t *frame = px_box(root, 0, 0, 34, 14, PX_TEXT, PX_BG);     // child 0
+    lv_obj_set_style_border_width(frame, 2, 0);
+    px_rect(root, 34, 4, 2, 6, PX_TEXT);                              // child 1 (tip)
+    lv_obj_t *num = px_label(root, &pixel_font_8, PX_TEXT, "--");     // child 2
+    lv_obj_set_width(num, 34);
+    lv_obj_set_style_text_align(num, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(num, 0, 3);
     px_battery_set(root, -1);
     return root;
 }
 
 void px_battery_set(lv_obj_t *icon, int soc) {
     if (!icon) return;
-    lv_obj_t *outline = lv_obj_get_child(icon, 0);
-    lv_obj_t *tip = lv_obj_get_child(icon, 1);
-    const bool low = soc >= 0 && soc <= 15;
-    const uint32_t edge = low ? PX_WARN : PX_TEXT;
-    px_box_set_colors(outline, edge, PX_BG);
-    lv_obj_set_style_bg_color(tip, lv_color_hex(edge), 0);
-    const int lit = soc < 0 ? 0 : soc > 66 ? 3 : soc > 33 ? 2 : 1;
-    for (int i = 0; i < BAT_CELLS; i++) {
-        lv_obj_t *cell = lv_obj_get_child(icon, 2 + i);
-        lv_obj_set_style_bg_color(cell, lv_color_hex(low ? PX_WARN : PX_ACCENT), 0);
-        if (i < lit) lv_obj_remove_flag(cell, LV_OBJ_FLAG_HIDDEN);
-        else lv_obj_add_flag(cell, LV_OBJ_FLAG_HIDDEN);
-    }
+    const uint32_t c = soc < 0 ? PX_TEXT : soc <= 15 ? PX_WARN : soc <= 40 ? PX_ACCENT2 : PX_ACCENT;
+    px_box_set_colors(lv_obj_get_child(icon, 0), c, PX_BG);
+    lv_obj_set_style_bg_color(lv_obj_get_child(icon, 1), lv_color_hex(c), 0);
+    char text[4] = "--";
+    if (soc >= 0) lv_snprintf(text, sizeof(text), "%d", soc > 100 ? 100 : soc);
+    lv_label_set_text(lv_obj_get_child(icon, 2), text);
 }
 
-// ---- Wi-Fi: three rising 4 px bars ------------------------------------------
+// ---- Wi-Fi: 4 signal bars, one image per level (icons_wifi.c) ---------------
+
+extern const lv_image_dsc_t px_wifi_icons[5];
 
 lv_obj_t *px_wifi_create(lv_obj_t *parent, int32_t x, int32_t y) {
-    lv_obj_t *root = bare(parent);
-    lv_obj_set_pos(root, x, y);
-    lv_obj_set_size(root, 16, 14);
-    for (int i = 0; i < 3; i++) {
-        const int32_t h = 6 + i * 4;
-        px_rect(root, i * 6, 14 - h, 4, h, PX_TEXT);
-    }
-    px_wifi_set(root, false);
-    return root;
+    lv_obj_t *img = lv_image_create(parent);
+    lv_obj_set_pos(img, x, y);
+    lv_image_set_src(img, &px_wifi_icons[0]);
+    return img;
 }
 
-void px_wifi_set(lv_obj_t *icon, bool connected) {
+void px_wifi_set(lv_obj_t *icon, int bars) {
     if (!icon) return;
-    for (int i = 0; i < 3; i++) {
-        lv_obj_set_style_bg_color(lv_obj_get_child(icon, i),
-                                  lv_color_hex(connected ? PX_ACCENT : PX_WARN), 0);
-    }
+    if (bars < 0) bars = 0;
+    if (bars > 4) bars = 4;
+    if (lv_image_get_src(icon) != &px_wifi_icons[bars]) lv_image_set_src(icon, &px_wifi_icons[bars]);
 }

@@ -124,7 +124,44 @@ static void test_beep(void) {
     CHECK(solat_beep_render(NULL, 10, 0, rate, 1) == 0);
 }
 
+static void test_settings(void) {
+    // Auto-off timeout, including "never".
+    solat_idle_t s;
+    solat_idle_init(&s, 0);
+    solat_idle_set_timeout(&s, solat_auto_off_ms(0));            // 15 s
+    CHECK(!solat_idle_poll(&s, 14999));
+    CHECK(solat_idle_poll(&s, 15000));
+    CHECK(solat_idle_off_ms(&s, 15000) == 0);
+    CHECK(solat_idle_off_ms(&s, 75000) == 60000);
+    CHECK(solat_idle_wake(&s, 80000));
+    CHECK(solat_idle_off_ms(&s, 90000) == 0);
+    solat_idle_set_timeout(&s, solat_auto_off_ms(4));            // never
+    CHECK(solat_auto_off_ms(4) == 0);
+    CHECK(!solat_idle_poll(&s, 80000 + 3600000));
+
+    CHECK(solat_auto_off_step(4, 1) == 0);
+    CHECK(solat_auto_off_step(0, -1) == 4);
+    CHECK(solat_auto_off_ms(99) == solat_auto_off_ms(SOLAT_AUTO_OFF_DEFAULT));
+
+    CHECK(solat_level_step(100, 1) == 100);
+    CHECK(solat_level_step(10, -1) == 10);
+    CHECK(solat_level_step(60, 1) == 70);
+    CHECK(solat_level_clamp(0) == 10);
+    CHECK(solat_level_clamp(84) == 80);
+    CHECK(solat_level_clamp(250) == 100);
+
+    CHECK(solat_wifi_bars(0) == 0);
+    CHECK(solat_wifi_bars(-55) == 4);
+    CHECK(solat_wifi_bars(-63) == 3);
+    CHECK(solat_wifi_bars(-75) == 2);
+    CHECK(solat_wifi_bars(-90) == 1);
+    CHECK(solat_sleep_seconds(0, 1000, 60) == 0);                // no next prayer
+    CHECK(solat_sleep_seconds(1000 + 3600, 1000, 60) == 3540);
+    CHECK(solat_sleep_seconds(1000 + 80, 1000, 60) == -1);       // too close: stay awake
+}
+
 int main(void) {
+    test_settings();
     test_beep();
     test_ok_classifier();
     test_idle();

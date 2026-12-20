@@ -34,8 +34,8 @@ lv_obj_t *ui_pasport_create(void) {
 
     lv_obj_t *title = px_label(s_scr, &pixel_font_8, PX_ACCENT2, "PASPORT");
     lv_obj_set_pos(title, 24, 14);
-    s_wifi = px_wifi_create(s_scr, 168, 10);
-    s_battery = px_battery_create(s_scr, 190, 10);
+    s_wifi = px_wifi_create(s_scr, 160, 10);
+    s_battery = px_battery_create(s_scr, 182, 10);
 
     // Identity card
     lv_obj_t *card = px_box(s_scr, 8, 30, 224, 150, PX_ACCENT, PX_BG);
@@ -105,10 +105,10 @@ void ui_pasport_set_countdown(const char *countdown, bool warning) {
     }
 }
 
-void ui_pasport_set_status(int battery_soc, bool wifi_on) {
+void ui_pasport_set_status(int battery_soc, int wifi_bars) {
     if (!s_scr) return;
     px_battery_set(s_battery, battery_soc);
-    px_wifi_set(s_wifi, wifi_on);
+    px_wifi_set(s_wifi, wifi_bars);
 }
 
 void ui_pasport_set_zone(const char *zone) {

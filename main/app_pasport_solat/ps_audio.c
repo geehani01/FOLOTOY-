@@ -14,7 +14,7 @@ static const char *TAG = "ps_audio";
 #define SAMPLE_RATE  16000
 #define CHUNK        320          // 20 ms: a stop request is noticed within one chunk
 #define AMPLITUDE    9000
-#define VOLUME       70
+#define VOLUME_DEFAULT 70
 
 #define CMD_BEEP     1u
 #define CMD_STOP     2u
@@ -22,6 +22,7 @@ static const char *TAG = "ps_audio";
 static TaskHandle_t s_task;
 static SemaphoreHandle_t s_codec;   // one user of the codec at a time (beep / AI)
 static volatile bool s_playing;
+static volatile int s_volume = VOLUME_DEFAULT;   // user setting, 10..100
 
 static void audio_task(void *arg) {
     (void)arg;
@@ -35,6 +36,7 @@ static void audio_task(void *arg) {
         // beeps matter), but give up after a while.
         if (xSemaphoreTake(s_codec, pdMS_TO_TICKS(20000)) != pdTRUE) continue;
         s_playing = true;
+        bsp_audio_set_volume((uint8_t)s_volume);   // the setting may have changed
         uint32_t pos = 0;
         size_t n;
         while ((n = solat_beep_render(buf, CHUNK, pos, SAMPLE_RATE, AMPLITUDE)) > 0) {
@@ -60,7 +62,7 @@ esp_err_t ps_audio_init(void) {
         ESP_LOGE(TAG, "audio unavailable: %s", esp_err_to_name(err));
         return err;
     }
-    bsp_audio_set_volume(VOLUME);
+    bsp_audio_set_volume((uint8_t)s_volume);
     s_codec = xSemaphoreCreateMutex();
     if (!s_codec) return ESP_ERR_NO_MEM;
     if (xTaskCreate(audio_task, "ps_audio", 3072, NULL, 4, &s_task) != pdPASS) {
@@ -92,4 +94,14 @@ bool ps_audio_lock(uint32_t timeout_ms) {
 
 void ps_audio_unlock(void) {
     if (s_codec) xSemaphoreGive(s_codec);
+}
+
+void ps_audio_set_volume(int percent) {
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    s_volume = percent;
+}
+
+int ps_audio_volume(void) {
+    return s_volume;
 }

@@ -124,6 +124,20 @@ esp_err_t ps_storage_set_sound(bool on) {
     return write_value("sound", &v, 'b');
 }
 
+uint8_t ps_storage_get_u8(const char *key, uint8_t def) {
+    nvs_handle_t h;
+    uint8_t v = def;
+    if (s_ready && nvs_open(NS, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u8(h, key, &v) != ESP_OK) v = def;
+        nvs_close(h);
+    }
+    return v;
+}
+
+esp_err_t ps_storage_set_u8(const char *key, uint8_t value) {
+    return write_value(key, &value, 'b');
+}
+
 int64_t ps_storage_get_last_sync(void) { return read_i64("last_sync"); }
 esp_err_t ps_storage_set_last_sync(int64_t unix_s) { return write_value("last_sync", &unix_s, 'i'); }
 int64_t ps_storage_get_clock(void) { return read_i64("clock"); }

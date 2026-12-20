@@ -47,8 +47,19 @@ void solat_ok_cancel(solat_ok_state_t *s) {
 
 void solat_idle_init(solat_idle_t *s, int64_t now_ms) {
     s->last_activity_ms = now_ms;
+    s->timeout_ms = SOLAT_IDLE_DIM_MS;
     s->dimmed = false;
     s->swallow = false;
+}
+
+void solat_idle_set_timeout(solat_idle_t *s, int64_t timeout_ms) {
+    s->timeout_ms = timeout_ms > 0 ? timeout_ms : 0;
+}
+
+int64_t solat_idle_off_ms(const solat_idle_t *s, int64_t now_ms) {
+    if (!s->dimmed) return 0;
+    const int64_t off = now_ms - s->last_activity_ms - s->timeout_ms;
+    return off > 0 ? off : 0;
 }
 
 bool solat_idle_on_button(solat_idle_t *s, bool is_release, int64_t now_ms) {
@@ -66,7 +77,9 @@ bool solat_idle_on_button(solat_idle_t *s, bool is_release, int64_t now_ms) {
 }
 
 bool solat_idle_poll(solat_idle_t *s, int64_t now_ms) {
-    if (s->dimmed || now_ms - s->last_activity_ms < SOLAT_IDLE_DIM_MS) return false;
+    if (s->dimmed || s->timeout_ms <= 0 || now_ms - s->last_activity_ms < s->timeout_ms) {
+        return false;
+    }
     s->dimmed = true;
     return true;
 }
@@ -76,6 +89,54 @@ bool solat_idle_wake(solat_idle_t *s, int64_t now_ms) {
     s->dimmed = false;
     s->last_activity_ms = now_ms;
     return was;
+}
+
+// ---- settings choices -----------------------------------------------------------------
+
+int solat_level_clamp(int level) {
+    level = (level + SOLAT_LEVEL_STEP / 2) / SOLAT_LEVEL_STEP * SOLAT_LEVEL_STEP;
+    if (level < SOLAT_LEVEL_MIN) return SOLAT_LEVEL_MIN;
+    if (level > SOLAT_LEVEL_MAX) return SOLAT_LEVEL_MAX;
+    return level;
+}
+
+int solat_level_step(int level, int dir) {
+    return solat_level_clamp(solat_level_clamp(level) + (dir > 0 ? SOLAT_LEVEL_STEP : -SOLAT_LEVEL_STEP));
+}
+
+static const struct { int64_t ms; const char *name; } AUTO_OFF[SOLAT_AUTO_OFF_COUNT] = {
+    { 15000, "15 SAAT" }, { 30000, "30 SAAT" }, { 60000, "1 MINIT" },
+    { 300000, "5 MINIT" }, { 0, "TIDAK" },
+};
+
+static int auto_off_valid(int choice) {
+    return choice >= 0 && choice < SOLAT_AUTO_OFF_COUNT ? choice : SOLAT_AUTO_OFF_DEFAULT;
+}
+
+int64_t solat_auto_off_ms(int choice) { return AUTO_OFF[auto_off_valid(choice)].ms; }
+const char *solat_auto_off_name(int choice) { return AUTO_OFF[auto_off_valid(choice)].name; }
+
+int solat_auto_off_step(int choice, int dir) {
+    choice = auto_off_valid(choice) + (dir > 0 ? 1 : -1);
+    return (choice + SOLAT_AUTO_OFF_COUNT) % SOLAT_AUTO_OFF_COUNT;
+}
+
+// ---- Wi-Fi icon -----------------------------------------------------------------------
+
+int solat_wifi_bars(int rssi_dbm) {
+    if (rssi_dbm >= 0) return 0;              // 0 = not connected
+    if (rssi_dbm >= -60) return 4;
+    if (rssi_dbm >= -70) return 3;
+    if (rssi_dbm >= -80) return 2;
+    return 1;
+}
+
+// ---- deep sleep -----------------------------------------------------------------------
+
+int64_t solat_sleep_seconds(int64_t next_time, int64_t now, int64_t lead_s) {
+    if (next_time <= 0) return 0;
+    const int64_t s = next_time - now - lead_s;
+    return s >= 30 ? s : -1;
 }
 
 // ---- beep ---------------------------------------------------------------------------

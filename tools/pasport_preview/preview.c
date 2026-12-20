@@ -165,7 +165,7 @@ int main(int argc, char **argv) {
 
     lv_obj_t *pasport = ui_pasport_create();
     ui_pasport_set_zone("SBH07");
-    ui_pasport_set_status(78, false);
+    ui_pasport_set_status(78, 3);
     ui_pasport_set_next(solat_name(next.id), nt);
     ui_pasport_set_countdown(cd, solat_is_warning((int64_t)next.time - now));
     ui_pasport_set_message("SEGERAK BERJAYA", false);
@@ -199,10 +199,26 @@ int main(int argc, char **argv) {
     snap(dir, "3c_tanya_gee_jawab", ai);
 
     lv_obj_t *tetapan = ui_tetapan_create();
-    ui_tetapan_set_zone("SBH07", "SABAH", "KOTA KINABALU, RANAU, KOTA BELUD, TUARAN...", false);
-    ui_tetapan_set_sync("17 DIS 2026 3:10 PTG", "BERJAYA", false);
-    ui_tetapan_set_sound(true);
-    snap(dir, "4_tetapan", tetapan);
+    ui_tetapan_view_t tv = {
+        .cursor = -1, .volume = 70, .brightness = 80, .auto_off = "30 SAAT", .sound = true,
+        .zone = "SBH07", .zone_state = "SABAH",
+        .zone_area = "KOTA KINABALU, RANAU, KOTA BELUD, TUARAN, PENAMPANG, PAPAR",
+        .sync_short = "BERJAYA", .sync_when = "17 DIS 2026 3:10 PTG", .sync_status = "BERJAYA",
+    };
+    ui_tetapan_show(&tv);
+    snap(dir, "4a_tetapan", tetapan);
+    tv.cursor = TET_VOLUM;
+    tv.editing = true;
+    ui_tetapan_show(&tv);
+    snap(dir, "4b_tetapan_volum", tetapan);
+    tv.editing = false;
+    tv.cursor = TET_TIDUR;
+    ui_tetapan_show(&tv);
+    snap(dir, "4c_tetapan_tidur", tetapan);
+    tv.cursor = TET_ZON;
+    tv.zone_mode = true;
+    ui_tetapan_show(&tv);
+    snap(dir, "4d_tetapan_zon", tetapan);
 
     contact_sheet(dir);
     return 0;
