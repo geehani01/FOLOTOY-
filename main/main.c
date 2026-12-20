@@ -12,6 +12,8 @@
 //   On TETAPAN: OK opens the menu (volume, brightness, screen auto-off, sound,
 //     zone, sync, sleep). UP/DOWN choose, OK changes, OK long closes the menu.
 //   DOWN long (TETAPAN)  sound on/off
+//   UP held           release after 0.5 s: screen off; held 3 s or more: deep sleep
+//                     (the hardware power button cuts power and cannot be read)
 //   Screen turns off after the chosen idle time; any button while off only wakes it.
 //   After SLEEP_AFTER_OFF_MS with the screen off the device deep-sleeps; a button or
 //   the next prayer time (SLEEP_WAKE_LEAD_S early, so the beep is on time) wakes it.
@@ -19,7 +21,8 @@
 // Data flow
 //   boot: NVS -> restore clock if the RTC lost it -> load this month's data
 //   missing data / untrusted clock / OK -> sync worker: Wi-Fi -> SNTP -> HTTPS -> NVS
-//   Wi-Fi is switched off as soon as the sync ends; the app runs fully offline.
+//   Wi-Fi stays connected in the background (modem sleep) while the screen is on and
+//   for 2 minutes after; otherwise it is off and the app runs fully offline.
 //
 // Threads
 //   button callback (esp_timer task) -> enqueue only
@@ -72,6 +75,8 @@ static const char *TAG = "pasport_solat";
 #define SLEEP_AFTER_OFF_MS  (10 * 60 * 1000)   // screen off this long -> deep sleep
 #define SLEEP_QUICK_MS      (60 * 1000)        // same, after a prayer-time wake-up
 #define SLEEP_WAKE_LEAD_S   60                 // wake this early for a prayer time
+#define WIFI_KEEP_AFTER_OFF_MS (2 * 60 * 1000)  // background Wi-Fi after the screen goes off
+#define UP_SLEEP_HOLD_MS    3000               // UP held this long: deep sleep
 #define KEY_GUARD_TIMEOUT_US (3 * 1000 * 1000)
 #define SLEEP_MAGIC         0x534C5050u        // "SLPP": we went to sleep on purpose
 #define RTC_TRUST_MAGIC     0x50534E54u      // "PSNT": SNTP succeeded this power cycle
@@ -119,6 +124,7 @@ static int s_battery = -1;
 static int s_menu = -1;                      // selected row, -1 = closed
 static bool s_editing;
 static bool s_sleep_request;
+static int64_t s_up_long_ms = -1;           // when UP became a long press
 
 // Deep sleep.
 static RTC_NOINIT_ATTR uint32_t s_sleep_mark;
@@ -792,6 +798,25 @@ static void handle_input(const app_event_t *in) {
     const int64_t ms = uptime_ms();
     const bsp_btn_ev_t ev = in->event;
 
+    // UP held: screen off, or deep sleep when held for 3 s. Decided on release.
+    if (in->btn == BSP_BTN_UP && ev == BSP_BTN_LONG) {
+        s_up_long_ms = ms;
+        return;
+    }
+    if (in->btn == BSP_BTN_UP && ev == BSP_BTN_RELEASE && s_up_long_ms >= 0) {
+        const int64_t held = ms - s_up_long_ms + BSP_BTN_LONG_PRESS_MS;
+        s_up_long_ms = -1;
+        ESP_LOGI(TAG, "UP held %lld ms", (long long)held);
+        if (held >= UP_SLEEP_HOLD_MS) {
+            s_sleep_request = true;
+        } else {
+            s_editing = false;
+            solat_idle_force_off(&s_idle, ms);
+            bsp_display_backlight(BACKLIGHT_DIM);
+        }
+        return;
+    }
+
     if (s_zone_mode) {
         if (ev == BSP_BTN_CLICK && in->btn == BSP_BTN_UP) {
             s_zone_pick = solat_zone_step(s_zone_pick, -1);
@@ -895,6 +920,7 @@ static bool sleep_allowed(void) {
 static void enter_deep_sleep(bool manual) {
     const int64_t now = now_unix();
     const int64_t secs = prayer_wake_seconds(now);
+    ps_wifi_keep(false);                      // the background connection goes first
     if (secs < 0 || !sleep_allowed()) {
         if (manual) set_message(secs < 0 ? "WAKTU SOLAT HAMPIR.\nTIDUR SELEPAS AZAN."
                                          : "PERANTI SIBUK.\nCUBA LAGI SEBENTAR.", true,
@@ -1018,6 +1044,12 @@ static void app_task(void *arg) {
                     s_tetapan_dirty = true;
                 }
             }
+            // Background Wi-Fi while the screen is on and for 2 minutes after it goes
+            // off; never after a prayer-time wake-up (that one only beeps).
+            const bool keep = !s_quick_sleep &&
+                              (!s_idle.dimmed ||
+                               solat_idle_off_ms(&s_idle, uptime_ms()) < WIFI_KEEP_AFTER_OFF_MS);
+            ps_wifi_keep(keep);
             wifi_bars = solat_wifi_bars(ps_wifi_rssi());
             if (uptime_s() >= next_clock_save) {
                 if (solat_clock_plausible(now)) (void)ps_storage_set_clock(now);

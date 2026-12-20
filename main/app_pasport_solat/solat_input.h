@@ -38,6 +38,8 @@ typedef struct {
 
 void solat_idle_init(solat_idle_t *s, int64_t now_ms);
 void solat_idle_set_timeout(solat_idle_t *s, int64_t timeout_ms);
+// Turn the screen off now (UP held); the next button press only wakes it.
+void solat_idle_force_off(solat_idle_t *s, int64_t now_ms);
 // How long the screen has been off (0 while on).
 int64_t solat_idle_off_ms(const solat_idle_t *s, int64_t now_ms);
 // Feed every button event. Returns true when the event must be ignored

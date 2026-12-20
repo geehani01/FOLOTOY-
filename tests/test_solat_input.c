@@ -139,6 +139,13 @@ static void test_settings(void) {
     CHECK(solat_auto_off_ms(4) == 0);
     CHECK(!solat_idle_poll(&s, 80000 + 3600000));
 
+    solat_idle_init(&s, 0);
+    solat_idle_force_off(&s, 1000);
+    CHECK(s.dimmed);
+    CHECK(solat_idle_off_ms(&s, 1000) == 0);
+    CHECK(solat_idle_off_ms(&s, 61000) == 60000);
+    CHECK(!solat_idle_poll(&s, 70000));                        // already off: no second dim
+    CHECK(solat_idle_on_button(&s, false, 80000));             // next press only wakes
     CHECK(solat_auto_off_step(4, 1) == 0);
     CHECK(solat_auto_off_step(0, -1) == 4);
     CHECK(solat_auto_off_ms(99) == solat_auto_off_ms(SOLAT_AUTO_OFF_DEFAULT));

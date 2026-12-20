@@ -56,6 +56,12 @@ void solat_idle_set_timeout(solat_idle_t *s, int64_t timeout_ms) {
     s->timeout_ms = timeout_ms > 0 ? timeout_ms : 0;
 }
 
+void solat_idle_force_off(solat_idle_t *s, int64_t now_ms) {
+    s->dimmed = true;
+    s->swallow = false;
+    s->last_activity_ms = now_ms - s->timeout_ms;   // the off time starts now
+}
+
 int64_t solat_idle_off_ms(const solat_idle_t *s, int64_t now_ms) {
     if (!s->dimmed) return 0;
     const int64_t off = now_ms - s->last_activity_ms - s->timeout_ms;

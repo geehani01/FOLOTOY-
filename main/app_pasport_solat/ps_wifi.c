@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "sdkconfig.h"
 
 #include <string.h>
@@ -28,6 +29,7 @@ static EventGroupHandle_t s_events;
 static esp_netif_t *s_netif;
 static esp_event_handler_instance_t s_wifi_handler, s_ip_handler;
 static int s_users;
+static volatile bool s_keep;                  // background connection while the screen is on
 static int s_retries;
 static bool s_running;
 static esp_timer_handle_t s_retry_timer;
@@ -56,7 +58,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
                  d ? d->rssi : 0);
         if (!s_running) return;
         // In use (TANYA GEE, a sync): keep trying with back-off, never give up.
-        if (s_users > 0 || ++s_retries <= WIFI_MAX_RETRIES) retry_later();
+        if (s_users > 0 || s_keep || ++s_retries <= WIFI_MAX_RETRIES) retry_later();
         else xEventGroupSetBits(s_events, BIT_FAILED);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         s_retries = 0;
@@ -93,9 +95,13 @@ static void radio_stop(void) {
         esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, s_ip_handler);
         s_ip_handler = NULL;
     }
+    // Stop first and let the driver task settle before deinit: deinit straight after
+    // stop logged "timeout when WiFi un-init" on this board.
     esp_wifi_disconnect();
     esp_wifi_stop();
+    vTaskDelay(pdMS_TO_TICKS(100));
     esp_wifi_deinit();
+    xEventGroupClearBits(s_events, BIT_CONNECTED | BIT_FAILED);
     s_running = false;
     ESP_LOGI(TAG, "Wi-Fi off");
 }
@@ -125,9 +131,9 @@ static bool radio_start(void) {
         esp_wifi_set_config(WIFI_IF_STA, &wc) != ESP_OK || esp_wifi_start() != ESP_OK) {
         return false;
     }
-    // No modem sleep: the radio is only on while used, and power save makes the
-    // router drop the C3 during long WebSocket/HTTPS sessions.
-    esp_wifi_set_ps(WIFI_PS_NONE);
+    // Modem sleep only while the connection is merely kept in the background; in
+    // use (WebSocket/HTTPS) power save made the router drop the C3.
+    esp_wifi_set_ps(s_users > 0 ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
     return true;
 }
 
@@ -153,8 +159,8 @@ bool ps_wifi_acquire(uint32_t timeout_ms) {
     const EventBits_t bits = xEventGroupWaitBits(s_events, BIT_CONNECTED | BIT_FAILED, pdFALSE,
                                                  pdFALSE, pdMS_TO_TICKS(timeout_ms));
     const bool ok = (bits & BIT_CONNECTED) != 0;
-    if (ok) s_users++;
-    else if (s_users == 0) radio_stop();
+    if (ok && s_users++ == 0) esp_wifi_set_ps(WIFI_PS_NONE);
+    else if (!ok && s_users == 0 && !s_keep) radio_stop();
     xSemaphoreGive(s_lock);
     if (!ok) ESP_LOGW(TAG, "connect failed");
     return ok;
@@ -163,7 +169,24 @@ bool ps_wifi_acquire(uint32_t timeout_ms) {
 void ps_wifi_release(void) {
     if (!s_lock) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_users > 0 && --s_users == 0 && s_running) radio_stop();
+    if (s_users > 0 && --s_users == 0 && s_running) {
+        if (s_keep) esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        else radio_stop();
+    }
+    xSemaphoreGive(s_lock);
+}
+
+void ps_wifi_keep(bool on) {
+    s_keep = on;
+    if (!ps_wifi_configured() || !s_lock) return;
+    // Never wait: ps_wifi_acquire() holds the lock while it connects. Whoever holds
+    // it sees s_keep afterwards; the caller simply tries again a second later.
+    if (xSemaphoreTake(s_lock, 0) != pdTRUE) return;
+    if (on && !s_running) {
+        if (!radio_start()) radio_stop();
+    } else if (!on && s_users == 0 && s_running) {
+        radio_stop();
+    }
     xSemaphoreGive(s_lock);
 }
 
